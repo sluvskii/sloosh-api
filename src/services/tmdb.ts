@@ -1,3 +1,4 @@
+import { LRUCache } from "lru-cache"
 import { config } from "../config"
 import { localizeCountry, resolveCountryCode, localizePlaceOfBirth } from "../utils/countries"
 import type {
@@ -30,12 +31,10 @@ export interface DiscoverOptions {
   page?: number
 }
 
-const IMAGE_BASE = config.tmdb.imageBaseUrl
-
 export function formatImageUrl(path: string | null | undefined, size: "w500" | "original" = "original"): string | undefined {
   if (!path) return undefined
   if (path.startsWith("http")) return path
-  return `${IMAGE_BASE}/${size}${path}`
+  return `${config.tmdb.imageBaseUrl}/${size}${path}`
 }
 
 function buildHeaders(): Record<string, string> {
@@ -83,6 +82,22 @@ async function tmdbFetch<T>(endpoint: string, params: Record<string, string> = {
     throw new TmdbHttpError(res.status, `TMDB error ${res.status}: ${res.statusText} at ${endpoint}`)
   }
   return res.json() as Promise<T>
+}
+
+const tmdbSubrequestCache = new LRUCache<string, any>({
+  max: 1000,
+  ttl: 1000 * 60 * 60 * 12, // 12 hours
+})
+
+export async function tmdbFetchCached<T>(endpoint: string, params: Record<string, string> = {}, ttlMs: number = 1000 * 60 * 60 * 12): Promise<T> {
+  const cacheKey = `${endpoint}:${JSON.stringify(params)}`
+  const cached = tmdbSubrequestCache.get(cacheKey)
+  if (cached !== undefined) {
+    return cached as T
+  }
+  const result = await tmdbFetch<T>(endpoint, params)
+  tmdbSubrequestCache.set(cacheKey, result, { ttl: ttlMs })
+  return result
 }
 
 export const TMDB_GENRES: Record<number, string> = {
@@ -815,7 +830,7 @@ export class TMDBService {
     let collection: MovieCollectionDto | null = null
     if (data.belongs_to_collection?.id) {
       try {
-        const collData = await tmdbFetch<any>(`/collection/${data.belongs_to_collection.id}`)
+        const collData = await tmdbFetchCached<any>(`/collection/${data.belongs_to_collection.id}`, {}, 1000 * 60 * 60 * 24)
         const parts: CollectionPartDto[] = (collData.parts || [])
           .sort((a: any, b: any) => {
             const dateA = a.release_date || "9999"
@@ -891,12 +906,12 @@ export class TMDBService {
     if (similar.length < 6 && data.genres && data.genres.length > 0) {
       try {
         const genreId = data.genres[0].id
-        const disc = await tmdbFetch<any>("/discover/movie", {
+        const disc = await tmdbFetchCached<any>("/discover/movie", {
           with_genres: String(genreId),
           sort_by: "popularity.desc",
           "vote_count.gte": "50",
           page: "1",
-        })
+        }, 1000 * 60 * 60 * 6)
         for (const item of (disc.results || [])) {
           const idStr = String(item.id)
           if (idStr !== String(id) && !seenSimilarIds.has(idStr) && item.poster_path && (item.title || item.original_title)) {
@@ -1079,12 +1094,12 @@ export class TMDBService {
     if (similarTv.length < 6 && data.genres && data.genres.length > 0) {
       try {
         const genreId = data.genres[0].id
-        const disc = await tmdbFetch<any>("/discover/tv", {
+        const disc = await tmdbFetchCached<any>("/discover/tv", {
           with_genres: String(genreId),
           sort_by: "popularity.desc",
           "vote_count.gte": "20",
           page: "1",
-        })
+        }, 1000 * 60 * 60 * 6)
         for (const item of (disc.results || [])) {
           const idStr = String(item.id)
           if (idStr !== String(id) && !seenTvSimilarIds.has(idStr) && item.poster_path && (item.name || item.original_name)) {

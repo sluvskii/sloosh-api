@@ -78,8 +78,9 @@ app.use("/api/*", async (c, next) => {
 app.use("/api/*", async (c, next) => {
   await next()
   if (c.req.method === "GET" && c.res.status === 200) {
-    // Ensure CDN caches partition responses properly by auth header
-    c.header("Vary", "X-API-Key, Authorization, Accept-Encoding")
+    // Only vary on Accept-Encoding so Cloudflare and Edge CDNs can globally cache across all authorized clients
+    c.header("Vary", "Accept-Encoding")
+    c.header("X-Powered-By", "sloosh-edge")
     if (!c.res.headers.has("Cache-Control")) {
       const path = c.req.path
       if (path.includes("/movie/") || path.includes("/tv/") || path.includes("/person/") || path.includes("/collection/")) {

@@ -4,7 +4,7 @@ export const config = {
   allowedApiKeys: (process.env.ALLOWED_API_KEYS ? process.env.ALLOWED_API_KEYS.split(",").map((k: string) => k.trim()) : []).filter(Boolean) as string[],
   tmdb: {
     baseUrl: "https://api.themoviedb.org/3",
-    imageBaseUrl: "https://api-sloosh.vercel.app/api/v1/images/tmdb",
+    imageBaseUrl: process.env.IMAGES_BASE_URL || "https://api.sloosh.workers.dev/api/v1/images/tmdb",
     token: process.env.TMDB_TOKEN || "",
     defaultLanguage: process.env.DEFAULT_LANGUAGE || "ru-RU",
   },

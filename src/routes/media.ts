@@ -328,7 +328,7 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
   }
 })
 
-// Helper to attach Alloha streams & normalized IDs
+// Helper to attach Alloha streams & normalized IDs with fast timeout guard
 async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number) {
   const imdbId = details.externalIds?.imdb || details.ids?.imdb
   const kpId = details.externalIds?.kp || details.ids?.kp
@@ -336,13 +336,22 @@ async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number) {
   const originalTitle = details.originalTitle || details.original_title
   const year = details.year
 
-  const allohaInfo = await resolveAlloha(tmdbId, {
-    imdbId,
-    kpId,
-    title,
-    originalTitle,
-    year,
-  })
+  let allohaInfo: { kpId: number | null; imdbId: string | null; iframeUrl: string | null }
+  try {
+    const allohaPromise = resolveAlloha(tmdbId, {
+      imdbId,
+      kpId,
+      title,
+      originalTitle,
+      year,
+    })
+    const timeoutPromise = new Promise<{ kpId: null; imdbId: null; iframeUrl: null }>((resolve) =>
+      setTimeout(() => resolve({ kpId: null, imdbId: null, iframeUrl: null }), 2500)
+    )
+    allohaInfo = await Promise.race([allohaPromise, timeoutPromise])
+  } catch {
+    allohaInfo = { kpId: null, imdbId: null, iframeUrl: null }
+  }
 
   if (allohaInfo.kpId || allohaInfo.imdbId || allohaInfo.iframeUrl) {
     details.alloha = allohaInfo

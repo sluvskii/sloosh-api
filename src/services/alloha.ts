@@ -1,3 +1,4 @@
+import { LRUCache } from "lru-cache"
 import { config } from "../config"
 
 interface AllohaData {
@@ -119,7 +120,7 @@ async function queryAlloha(params: Record<string, string | number | undefined>):
       const url = `${config.alloha.baseUrl}/?${searchParams.toString()}`
       const res = await fetch(url, {
         headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(2500),
       })
 
       if (!res.ok) {
@@ -154,6 +155,16 @@ async function queryAlloha(params: Record<string, string | number | undefined>):
   return { response: null, usedToken: null }
 }
 
+export const allohaResolutionCache = new LRUCache<string, { kpId: number | null; imdbId: string | null; iframeUrl: string | null }>({
+  max: 3000,
+  ttl: 1000 * 60 * 60 * 24, // 24 hours
+})
+
+export const kpToTmdbCache = new LRUCache<number, { tmdbId: number | null; isTv: boolean }>({
+  max: 3000,
+  ttl: 1000 * 60 * 60 * 24, // 24 hours
+})
+
 export async function resolveAlloha(
   tmdbId: number,
   options?: ResolveAllohaOptions
@@ -162,6 +173,12 @@ export async function resolveAlloha(
   imdbId: string | null
   iframeUrl: string | null
 }> {
+  const cacheKey = `${tmdbId}:${options?.kpId ?? ""}:${options?.imdbId ?? ""}:${options?.title ?? ""}:${options?.year ?? ""}`
+  const cached = allohaResolutionCache.get(cacheKey)
+  if (cached) {
+    return cached
+  }
+
   let result: QueryResult = { response: null, usedToken: null }
 
   // 1. Try TMDB ID
@@ -201,7 +218,10 @@ export async function resolveAlloha(
 
   const res = result.response
   if (!res?.data) {
-    return { kpId: null, imdbId: null, iframeUrl: null }
+    const emptyResult = { kpId: null, imdbId: null, iframeUrl: null }
+    // Negative cache for 2 hours to avoid hammering Alloha repeatedly for missing media
+    allohaResolutionCache.set(cacheKey, emptyResult, { ttl: 1000 * 60 * 60 * 2 })
+    return emptyResult
   }
 
   const activeToken = result.usedToken || config.alloha.token
@@ -209,18 +229,30 @@ export async function resolveAlloha(
   const imdbId = res.data.id_imdb ?? options?.imdbId ?? null
   const iframeUrl = res.data.iframe ?? (kpId ? `https://stream.alloha.tv/?token=${activeToken}&kp=${kpId}` : null)
 
-  return { kpId, imdbId, iframeUrl }
+  const resolved = { kpId, imdbId, iframeUrl }
+  allohaResolutionCache.set(cacheKey, resolved)
+  return resolved
 }
 
 export async function resolveTmdbInfoByKp(kpId: number): Promise<{
   tmdbId: number | null
   isTv: boolean
 } | null> {
+  const cached = kpToTmdbCache.get(kpId)
+  if (cached !== undefined) {
+    return cached.tmdbId !== null ? cached : null
+  }
+
   const result = await queryAlloha({ kp: kpId })
   const res = result.response
-  if (!res?.data?.id_tmdb) return null
+  if (!res?.data?.id_tmdb) {
+    kpToTmdbCache.set(kpId, { tmdbId: null, isTv: false }, { ttl: 1000 * 60 * 60 * 2 })
+    return null
+  }
   const isTv = res.data.category === 2 || (res.data.seasons_count !== undefined && res.data.seasons_count > 0)
-  return { tmdbId: res.data.id_tmdb, isTv }
+  const resolved = { tmdbId: res.data.id_tmdb, isTv }
+  kpToTmdbCache.set(kpId, resolved)
+  return resolved
 }
 
 export async function resolveTmdbIdByKp(kpId: number): Promise<number | null> {
