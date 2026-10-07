@@ -248,7 +248,7 @@ export function resolveGenreIds(genres: string, isTv: boolean = false): string {
 
 export function mapRawMovie(m: any): MediaDto {
   const year = m.release_date ? parseInt(m.release_date.split("-")[0], 10) : undefined
-  const poster = formatImageUrl(m.poster_path, "w500")
+  const poster = formatImageUrl(m.poster_path, "w500") || formatImageUrl(m.backdrop_path, "w500")
   const backdrop = formatImageUrl(m.backdrop_path, "original") || poster
   const rating = m.vote_average ? Math.round(m.vote_average * 10) / 10 : 0
   const genres = Array.isArray(m.genres)
@@ -294,7 +294,7 @@ export function mapRawMovie(m: any): MediaDto {
 
 export function mapRawTv(t: any): MediaDto {
   const year = t.first_air_date ? parseInt(t.first_air_date.split("-")[0], 10) : undefined
-  const poster = formatImageUrl(t.poster_path, "w500")
+  const poster = formatImageUrl(t.poster_path, "w500") || formatImageUrl(t.backdrop_path, "w500")
   const backdrop = formatImageUrl(t.backdrop_path, "original") || poster
   const rating = t.vote_average ? Math.round(t.vote_average * 10) / 10 : 0
   const genres = Array.isArray(t.genres)
@@ -631,7 +631,7 @@ export class TMDBService {
 
     const results: MediaDto[] = rawItems
       .map((item: any) => item.media_type === "tv" ? mapRawTv(item) : mapRawMovie(item))
-      .filter((item: MediaDto) => item.poster && item.title.trim().length > 0)
+      .filter((item: MediaDto) => (item.poster || item.backdrop || item.releaseDate || item.year) && item.title.trim().length > 0)
 
     return {
       results,
