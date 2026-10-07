@@ -22,7 +22,7 @@ const memoryOverrides = new Map<string, MediaArtworkOverrideDto>()
 
 // Remote config loader
 let lastRemoteFetchTime = 0
-const REMOTE_FETCH_COOLDOWN_MS = 1000 * 20 // 20 seconds cooldown
+const REMOTE_FETCH_COOLDOWN_MS = 1000 * 5 // 5 seconds cooldown for rapid cross-instance edge synchronization
 
 export async function fetchRemoteOverridesIfNeeded(force: boolean = false): Promise<void> {
   const now = Date.now()

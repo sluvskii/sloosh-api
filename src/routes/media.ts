@@ -409,8 +409,9 @@ async function handleTvDetails(id: number, isKp: boolean): Promise<MediaDetailsD
   const cacheKey = `tv:v6:${isKp ? "kp_" : ""}${id}`
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
   if (cached) {
-    applyOverridesToDetails(cached)
-    return cached
+    const copy = JSON.parse(JSON.stringify(cached))
+    applyOverridesToDetails(copy)
+    return copy
   }
 
   let tmdbId = id
@@ -438,8 +439,8 @@ async function handleTvDetails(id: number, isKp: boolean): Promise<MediaDetailsD
   }
 
   await attachAllohaAndIds(details, tmdbId)
+  setCached(detailsCache, cacheKey, JSON.parse(JSON.stringify(details)))
   applyOverridesToDetails(details)
-  setCached(detailsCache, cacheKey, details)
   return details
 }
 
@@ -448,8 +449,9 @@ async function handleMovieDetails(id: number, isKp: boolean): Promise<MediaDetai
   const cacheKey = `movie:v6:${isKp ? "kp_" : ""}${id}`
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
   if (cached) {
-    applyOverridesToDetails(cached)
-    return cached
+    const copy = JSON.parse(JSON.stringify(cached))
+    applyOverridesToDetails(copy)
+    return copy
   }
 
   let tmdbId = id
@@ -486,8 +488,8 @@ async function handleMovieDetails(id: number, isKp: boolean): Promise<MediaDetai
   }
 
   await attachAllohaAndIds(details, tmdbId)
+  setCached(detailsCache, cacheKey, JSON.parse(JSON.stringify(details)))
   applyOverridesToDetails(details)
-  setCached(detailsCache, cacheKey, details)
   return details
 }
 
