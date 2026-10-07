@@ -9,6 +9,8 @@ export interface MediaArtworkOverrideDto {
   logoUrl?: string | null
   backdropUrl?: string | null
   backdropUrls?: string[] | null
+  backdropFocusX?: number | null
+  backdropFocusY?: number | null
   updatedAt?: number
   updatedBy?: string
 }
@@ -197,6 +199,12 @@ export function applyOverridesToDetails(details: MediaDetailsDto): void {
     } else {
       details.backdrops = [override.backdropUrl]
     }
+  }
+  if (override.backdropFocusX !== undefined && override.backdropFocusX !== null) {
+    details.backdropFocusX = override.backdropFocusX
+  }
+  if (override.backdropFocusY !== undefined && override.backdropFocusY !== null) {
+    details.backdropFocusY = override.backdropFocusY
   }
 }
 

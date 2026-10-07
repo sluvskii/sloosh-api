@@ -112,6 +112,8 @@ export interface MediaDetailsDto extends MediaDto {
   seasons?: TvSeasonSummaryDto[]
   similar?: MediaDto[]
   backdrops?: string[]
+  backdropFocusX?: number | null
+  backdropFocusY?: number | null
   availableLogos?: MediaImageItemDto[]
   availablePosters?: MediaImageItemDto[]
   alloha?: {
