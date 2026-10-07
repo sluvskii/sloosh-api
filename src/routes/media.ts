@@ -650,6 +650,7 @@ const handleSaveOverride = async (c: any) => {
       posterUrl: body.posterUrl || undefined,
       logoUrl: body.logoUrl || undefined,
       backdropUrl: body.backdropUrl || undefined,
+      backdropUrls: Array.isArray(body.backdropUrls) ? body.backdropUrls.filter((u: any) => typeof u === "string" && Boolean(u)) : undefined,
       updatedAt: Math.floor(Date.now() / 1000),
       updatedBy: body.updatedBy || "admin",
     }

@@ -8,6 +8,7 @@ export interface MediaArtworkOverrideDto {
   posterUrl?: string | null
   logoUrl?: string | null
   backdropUrl?: string | null
+  backdropUrls?: string[] | null
   updatedAt?: number
   updatedBy?: string
 }
@@ -138,6 +139,16 @@ export function applyOverridesToDetails(details: MediaDetailsDto): void {
   if (override.backdropUrl) {
     details.backdrop = override.backdropUrl
     details.backdropUrl = override.backdropUrl
+  }
+  if (override.backdropUrls && Array.isArray(override.backdropUrls) && override.backdropUrls.length > 0) {
+    details.backdrops = override.backdropUrls
+  } else if (override.backdropUrl) {
+    if (details.backdrops && Array.isArray(details.backdrops)) {
+      const existing = details.backdrops.filter(b => b !== override.backdropUrl)
+      details.backdrops = [override.backdropUrl, ...existing]
+    } else {
+      details.backdrops = [override.backdropUrl]
+    }
   }
 }
 
