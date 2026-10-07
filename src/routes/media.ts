@@ -3,6 +3,15 @@ import { tmdb } from "../services/tmdb"
 import { resolveAlloha, resolveTmdbInfoByKp } from "../services/alloha"
 import { listCache, detailsCache, getCached, setCached } from "../services/cache"
 import type { MediaDetailsDto, MediaResponse } from "../types/models"
+import {
+  applyOverridesToDetails,
+  applyOverridesToMedia,
+  getAllOverrides,
+  saveOverride,
+  deleteOverride,
+  fetchRemoteOverridesIfNeeded,
+  type MediaArtworkOverrideDto,
+} from "../services/overrides"
 
 export const mediaRouter = new Hono()
 
@@ -367,9 +376,13 @@ async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number) {
 }
 
 async function handleTvDetails(id: number, isKp: boolean): Promise<MediaDetailsDto> {
+  await fetchRemoteOverridesIfNeeded()
   const cacheKey = `tv:v6:${isKp ? "kp_" : ""}${id}`
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
-  if (cached) return cached
+  if (cached) {
+    applyOverridesToDetails(cached)
+    return cached
+  }
 
   let tmdbId = id
   if (isKp) {
@@ -396,14 +409,19 @@ async function handleTvDetails(id: number, isKp: boolean): Promise<MediaDetailsD
   }
 
   await attachAllohaAndIds(details, tmdbId)
+  applyOverridesToDetails(details)
   setCached(detailsCache, cacheKey, details)
   return details
 }
 
 async function handleMovieDetails(id: number, isKp: boolean): Promise<MediaDetailsDto> {
+  await fetchRemoteOverridesIfNeeded()
   const cacheKey = `movie:v6:${isKp ? "kp_" : ""}${id}`
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
-  if (cached) return cached
+  if (cached) {
+    applyOverridesToDetails(cached)
+    return cached
+  }
 
   let tmdbId = id
   let isTv = false
@@ -439,6 +457,7 @@ async function handleMovieDetails(id: number, isKp: boolean): Promise<MediaDetai
   }
 
   await attachAllohaAndIds(details, tmdbId)
+  applyOverridesToDetails(details)
   setCached(detailsCache, cacheKey, details)
   return details
 }
@@ -602,3 +621,93 @@ const handleMediaImages = async (c: any) => {
 mediaRouter.get("/media/:id/images", handleMediaImages)
 mediaRouter.get("/movie/:id/images", handleMediaImages)
 mediaRouter.get("/tv/:id/images", handleMediaImages)
+
+// ==========================================
+// MEDIA ARTWORK OVERRIDES (Centralized Store)
+// ==========================================
+
+// GET /api/v1/overrides & /api/v1/admin/overrides
+const handleGetOverrides = async (c: any) => {
+  await fetchRemoteOverridesIfNeeded()
+  return c.json({ status: "success", data: getAllOverrides() })
+}
+mediaRouter.get("/overrides", handleGetOverrides)
+mediaRouter.get("/admin/overrides", handleGetOverrides)
+
+// POST /api/v1/admin/overrides & POST /api/v1/overrides
+const handleSaveOverride = async (c: any) => {
+  try {
+    const body = await c.req.json()
+    if (!body || (!body.mediaId && !body.tmdbId && !body.kpId)) {
+      return c.json({ status: "error", message: "Missing media ID" }, 400)
+    }
+
+    const item: MediaArtworkOverrideDto = {
+      mediaId: String(body.mediaId || body.tmdbId || body.kpId || "").trim(),
+      tmdbId: body.tmdbId ? parseInt(String(body.tmdbId), 10) : undefined,
+      kpId: body.kpId ? parseInt(String(body.kpId), 10) : undefined,
+      title: body.title || undefined,
+      posterUrl: body.posterUrl || undefined,
+      logoUrl: body.logoUrl || undefined,
+      backdropUrl: body.backdropUrl || undefined,
+      updatedAt: Math.floor(Date.now() / 1000),
+      updatedBy: body.updatedBy || "admin",
+    }
+
+    saveOverride(item)
+
+    // Invalidate detailsCache and listCache immediately
+    const idsToInvalidate = [
+      item.mediaId,
+      item.mediaId.replace(/^kp_/, ""),
+      item.mediaId.replace(/^tmdb_/, ""),
+      item.tmdbId ? String(item.tmdbId) : undefined,
+      item.kpId ? String(item.kpId) : undefined,
+      item.kpId ? `kp_${item.kpId}` : undefined,
+    ].filter(Boolean) as string[]
+
+    for (const key of idsToInvalidate) {
+      detailsCache.delete(`movie:v6:${key}`)
+      detailsCache.delete(`tv:v6:${key}`)
+      detailsCache.delete(`movie:v6:kp_${key}`)
+      detailsCache.delete(`tv:v6:kp_${key}`)
+      detailsCache.delete(`images:v3:movie:${key}`)
+      detailsCache.delete(`images:v3:tv:${key}`)
+      detailsCache.delete(`images:movie:${key}`)
+      detailsCache.delete(`images:tv:${key}`)
+    }
+    listCache.clear()
+
+    return c.json({ status: "success", data: item })
+  } catch (err: any) {
+    return c.json({ status: "error", message: err.message || "Failed to save override" }, 500)
+  }
+}
+mediaRouter.post("/admin/overrides", handleSaveOverride)
+mediaRouter.post("/overrides", handleSaveOverride)
+
+// DELETE /api/v1/admin/overrides/:id & DELETE /api/v1/overrides/:id
+const handleDeleteOverride = async (c: any) => {
+  const id = c.req.param("id")
+  if (!id) return c.json({ status: "error", message: "Missing ID" }, 400)
+
+  const deleted = deleteOverride(id)
+
+  const idsToInvalidate = [
+    id,
+    id.replace(/^kp_/, ""),
+    id.replace(/^tmdb_/, ""),
+    `kp_${id}`,
+  ]
+  for (const key of idsToInvalidate) {
+    detailsCache.delete(`movie:v6:${key}`)
+    detailsCache.delete(`tv:v6:${key}`)
+    detailsCache.delete(`images:v3:movie:${key}`)
+    detailsCache.delete(`images:v3:tv:${key}`)
+  }
+  listCache.clear()
+
+  return c.json({ status: "success", data: { deleted } })
+}
+mediaRouter.delete("/admin/overrides/:id", handleDeleteOverride)
+mediaRouter.delete("/overrides/:id", handleDeleteOverride)

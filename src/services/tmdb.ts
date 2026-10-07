@@ -18,6 +18,7 @@ import type {
   MediaImageItemDto,
   MediaImagesResponseDto,
 } from "../types/models"
+import { applyOverridesToMedia, applyOverridesToDetails } from "./overrides"
 
 export interface DiscoverOptions {
   query?: string
@@ -279,7 +280,7 @@ export function mapRawMovie(m: any): MediaDto {
     genres.push({ id: "anime", name: "аниме" })
   }
 
-  return {
+  const item: MediaDto = {
     id: String(m.id),
     title: m.title || m.original_title || "",
     originalTitle: m.original_title || m.title || "",
@@ -303,6 +304,8 @@ export function mapRawMovie(m: any): MediaDto {
       tmdb: m.id,
     },
   }
+  applyOverridesToMedia(item)
+  return item
 }
 
 export function mapRawTv(t: any): MediaDto {
@@ -325,7 +328,7 @@ export function mapRawTv(t: any): MediaDto {
     genres.push({ id: "anime", name: "аниме" })
   }
 
-  return {
+  const item: MediaDto = {
     id: String(t.id),
     title: t.name || t.original_name || "",
     name: t.name,
@@ -350,6 +353,8 @@ export function mapRawTv(t: any): MediaDto {
       tmdb: t.id,
     },
   }
+  applyOverridesToMedia(item)
+  return item
 }
 
 export function extractCrew(data: any, isTv: boolean = false): {
@@ -1003,7 +1008,7 @@ export class TMDBService {
       }
     }
 
-    return {
+    const result: MediaDetailsDto = {
       ...base,
       genres: (genreNames.length > 0 ? genreNames : (base.genres || []).map((g: any) => g.name).filter(Boolean)) as any,
       backdrop: base.backdrop || base.poster,
@@ -1030,6 +1035,8 @@ export class TMDBService {
         imdb: data.external_ids?.imdb_id || data.imdb_id,
       },
     }
+    applyOverridesToDetails(result)
+    return result
   }
 
   async getTvDetails(id: number): Promise<MediaDetailsDto> {
@@ -1228,7 +1235,7 @@ export class TMDBService {
       }
     }
 
-    return {
+    const result: MediaDetailsDto = {
       ...base,
       genres: (tvGenreNames.length > 0 ? tvGenreNames : (base.genres || []).map((g: any) => g.name).filter(Boolean)) as any,
       backdrop: base.backdrop || base.poster,
@@ -1254,6 +1261,8 @@ export class TMDBService {
         imdb: data.external_ids?.imdb_id,
       },
     }
+    applyOverridesToDetails(result)
+    return result
   }
 
   async getCollection(id: number): Promise<MovieCollectionDto> {
