@@ -530,3 +530,45 @@ mediaRouter.get("/person/:id", async (c) => {
     return handleRouteError(c, err, "Failed to fetch person details")
   }
 })
+
+// GET /api/v1/media/:id/images, /api/v1/movie/:id/images, /api/v1/tv/:id/images
+const handleMediaImages = async (c: any) => {
+  const origId = c.req.param("id")
+  const path = c.req.path
+  const isTvParam = c.req.query("type") === "tv" || origId.startsWith("tv_") || path.includes("/tv/")
+  const isKp = origId.startsWith("kp_")
+  const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
+  let id = parseInt(rawId, 10)
+  if (isNaN(id)) {
+    return c.json({ status: "error", message: "Invalid media ID" }, 400)
+  }
+
+  try {
+    let tmdbId = id
+    let isTv = isTvParam
+    if (isKp) {
+      const resolved = await resolveTmdbInfoByKp(id)
+      if (resolved?.tmdbId) {
+        tmdbId = resolved.tmdbId
+        if (resolved.mediaType) {
+          isTv = resolved.mediaType === "tv"
+        }
+      }
+    }
+    const cacheKey = `images:${isTv ? "tv" : "movie"}:${tmdbId}`
+    const cached = getCached<any>(detailsCache, cacheKey)
+    if (cached) {
+      return c.json({ status: "success", data: cached })
+    }
+
+    const images = await tmdb.getMediaImages(tmdbId, isTv)
+    setCached(detailsCache, cacheKey, images)
+    return c.json({ status: "success", data: images })
+  } catch (err: any) {
+    return handleRouteError(c, err, "Failed to fetch media images")
+  }
+}
+
+mediaRouter.get("/media/:id/images", handleMediaImages)
+mediaRouter.get("/movie/:id/images", handleMediaImages)
+mediaRouter.get("/tv/:id/images", handleMediaImages)

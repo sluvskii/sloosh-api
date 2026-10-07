@@ -112,11 +112,30 @@ export interface MediaDetailsDto extends MediaDto {
   seasons?: TvSeasonSummaryDto[]
   similar?: MediaDto[]
   backdrops?: string[]
+  availableLogos?: MediaImageItemDto[]
+  availablePosters?: MediaImageItemDto[]
   alloha?: {
     kpId: number | null
     imdbId: string | null
     iframeUrl: string | null
   }
+}
+
+export interface MediaImageItemDto {
+  url: string
+  filePath?: string
+  width?: number
+  height?: number
+  aspectRatio?: number
+  iso6391?: string | null
+  voteAverage?: number
+  voteCount?: number
+}
+
+export interface MediaImagesResponseDto {
+  logos: MediaImageItemDto[]
+  posters: MediaImageItemDto[]
+  backdrops: MediaImageItemDto[]
 }
 
 export interface TvSeasonSummaryDto {

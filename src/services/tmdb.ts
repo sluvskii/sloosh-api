@@ -15,6 +15,8 @@ import type {
   TvSeasonSummaryDto,
   TvSeasonEpisodeDto,
   TvNextEpisodeDto,
+  MediaImageItemDto,
+  MediaImagesResponseDto,
 } from "../types/models"
 
 export interface DiscoverOptions {
@@ -818,13 +820,36 @@ export class TMDBService {
     // ClearLogo (Transparent Logo)
     let logoUrl: string | null = null
     const logos = data.images?.logos || []
-    const ruLogo = logos.find((l: any) => l.iso_639_1 === "ru")
-    const enLogo = logos.find((l: any) => l.iso_639_1 === "en")
-    const fallbackLogo = logos[0]
-    const chosenLogo = ruLogo || enLogo || fallbackLogo
+    const ruLogos = logos.filter((l: any) => l.iso_639_1 === "ru")
+    const enLogos = logos.filter((l: any) => l.iso_639_1 === "en")
+    ruLogos.sort((a: any, b: any) => ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0)))
+    enLogos.sort((a: any, b: any) => ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0)))
+    const chosenLogo = ruLogos[0] || enLogos[0] || logos[0]
     if (chosenLogo?.file_path) {
       logoUrl = formatImageUrl(chosenLogo.file_path, "original") || null
     }
+
+    const availableLogos: MediaImageItemDto[] = logos.map((l: any) => ({
+      url: formatImageUrl(l.file_path, "original") || "",
+      filePath: l.file_path,
+      width: l.width,
+      height: l.height,
+      aspectRatio: l.aspect_ratio,
+      iso6391: l.iso_639_1,
+      voteAverage: l.vote_average,
+      voteCount: l.vote_count,
+    })).filter((l: any) => Boolean(l.url))
+
+    const availablePosters: MediaImageItemDto[] = (data.images?.posters || []).map((p: any) => ({
+      url: formatImageUrl(p.file_path, "w500") || "",
+      filePath: p.file_path,
+      width: p.width,
+      height: p.height,
+      aspectRatio: p.aspect_ratio,
+      iso6391: p.iso_639_1,
+      voteAverage: p.vote_average,
+      voteCount: p.vote_count,
+    })).filter((p: any) => Boolean(p.url))
 
     // Collection / Franchise
     let collection: MovieCollectionDto | null = null
@@ -965,6 +990,8 @@ export class TMDBService {
       duration: data.runtime || undefined,
       countries: (data.production_countries || []).map(localizeCountry).filter(Boolean),
       logo: logoUrl,
+      availableLogos: availableLogos.length > 0 ? availableLogos : undefined,
+      availablePosters: availablePosters.length > 0 ? availablePosters : undefined,
       cast,
       directors,
       writers,
@@ -1025,13 +1052,36 @@ export class TMDBService {
     // Logo
     let logoUrl: string | null = null
     const logos = data.images?.logos || []
-    const ruLogo = logos.find((l: any) => l.iso_639_1 === "ru")
-    const enLogo = logos.find((l: any) => l.iso_639_1 === "en")
-    const fallbackLogo = logos[0]
-    const chosenLogo = ruLogo || enLogo || fallbackLogo
+    const ruLogos = logos.filter((l: any) => l.iso_639_1 === "ru")
+    const enLogos = logos.filter((l: any) => l.iso_639_1 === "en")
+    ruLogos.sort((a: any, b: any) => ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0)))
+    enLogos.sort((a: any, b: any) => ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0)))
+    const chosenLogo = ruLogos[0] || enLogos[0] || logos[0]
     if (chosenLogo?.file_path) {
       logoUrl = formatImageUrl(chosenLogo.file_path, "original") || null
     }
+
+    const availableLogos: MediaImageItemDto[] = logos.map((l: any) => ({
+      url: formatImageUrl(l.file_path, "original") || "",
+      filePath: l.file_path,
+      width: l.width,
+      height: l.height,
+      aspectRatio: l.aspect_ratio,
+      iso6391: l.iso_639_1,
+      voteAverage: l.vote_average,
+      voteCount: l.vote_count,
+    })).filter((l: any) => Boolean(l.url))
+
+    const availablePosters: MediaImageItemDto[] = (data.images?.posters || []).map((p: any) => ({
+      url: formatImageUrl(p.file_path, "w500") || "",
+      filePath: p.file_path,
+      width: p.width,
+      height: p.height,
+      aspectRatio: p.aspect_ratio,
+      iso6391: p.iso_639_1,
+      voteAverage: p.vote_average,
+      voteCount: p.vote_count,
+    })).filter((p: any) => Boolean(p.url))
 
     const networks = (data.networks || []).map((n: any) => ({
       id: n.id,
@@ -1155,6 +1205,8 @@ export class TMDBService {
       duration,
       countries: (data.origin_country || (data.production_countries ? data.production_countries.map((c: any) => c.iso_3166_1 || c.name) : [])).map(localizeCountry).filter(Boolean),
       logo: logoUrl,
+      availableLogos: availableLogos.length > 0 ? availableLogos : undefined,
+      availablePosters: availablePosters.length > 0 ? availablePosters : undefined,
       cast,
       directors,
       writers,
@@ -1335,6 +1387,34 @@ export class TMDBService {
       awards,
       keyProjects,
       interestingFact,
+    }
+  }
+
+  async getMediaImages(id: number, isTv: boolean): Promise<MediaImagesResponseDto> {
+    const endpoint = isTv ? `/tv/${id}/images` : `/movie/${id}/images`
+    const data = await tmdbFetch<any>(endpoint, {
+      include_image_language: "ru,en,null",
+    })
+
+    const formatItem = (item: any, size: "original" | "w500" = "original"): MediaImageItemDto => ({
+      url: formatImageUrl(item.file_path, size) || "",
+      filePath: item.file_path,
+      width: item.width,
+      height: item.height,
+      aspectRatio: item.aspect_ratio,
+      iso6391: item.iso_639_1,
+      voteAverage: item.vote_average,
+      voteCount: item.vote_count,
+    })
+
+    const logos = (data.logos || []).map((l: any) => formatItem(l, "original")).filter((l: any) => Boolean(l.url))
+    const posters = (data.posters || []).map((p: any) => formatItem(p, "w500")).filter((p: any) => Boolean(p.url))
+    const backdrops = (data.backdrops || []).map((b: any) => formatItem(b, "original")).filter((b: any) => Boolean(b.url))
+
+    return {
+      logos,
+      posters,
+      backdrops,
     }
   }
 }
