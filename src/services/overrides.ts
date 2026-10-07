@@ -13,30 +13,56 @@ export interface MediaArtworkOverrideDto {
   updatedBy?: string
 }
 
-// In-memory persistent map across requests on this instance
+// Durable Firebase Realtime Database store for media artwork overrides
+const FIREBASE_OVERRIDES_URL = "https://sloosh-77434-default-rtdb.firebaseio.com/media_stats/media_artwork_overrides.json"
+const getFirebaseItemUrl = (id: string) => `https://sloosh-77434-default-rtdb.firebaseio.com/media_stats/media_artwork_overrides/${encodeURIComponent(id)}.json`
+
+// In-memory cache across requests on this instance
 const memoryOverrides = new Map<string, MediaArtworkOverrideDto>()
 
-// Remote config loader (from endpoint.json hosted on GitHub raw/Pages)
+// Remote config loader
 let lastRemoteFetchTime = 0
-const REMOTE_FETCH_COOLDOWN_MS = 1000 * 60 * 5 // 5 minutes
+const REMOTE_FETCH_COOLDOWN_MS = 1000 * 20 // 20 seconds cooldown
 
 export async function fetchRemoteOverridesIfNeeded(force: boolean = false): Promise<void> {
   const now = Date.now()
-  if (!force && now - lastRemoteFetchTime < REMOTE_FETCH_COOLDOWN_MS) {
+  if (!force && now - lastRemoteFetchTime < REMOTE_FETCH_COOLDOWN_MS && memoryOverrides.size > 0) {
     return
   }
   lastRemoteFetchTime = now
 
-  const urls = [
+  // 1. Primary durable store: Firebase Realtime Database
+  try {
+    const res = await fetch(FIREBASE_OVERRIDES_URL, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(3500),
+    })
+    if (res.ok) {
+      const data = await res.json() as any
+      if (data && typeof data === "object") {
+        for (const [_, item] of Object.entries(data)) {
+          if (item && typeof item === "object") {
+            saveOverrideToMemory(item as MediaArtworkOverrideDto)
+          }
+        }
+        return
+      }
+    }
+  } catch (err) {
+    console.error("[Overrides] Firebase fetch error:", err)
+  }
+
+  // 2. Fallback store: endpoint.json hosted on GitHub raw / Pages
+  const backupUrls = [
     "https://raw.githubusercontent.com/sluvskii/iOS-sloosh/main/endpoint.json",
     "https://sluvskii.github.io/iOS-sloosh/endpoint.json",
   ]
 
-  for (const url of urls) {
+  for (const url of backupUrls) {
     try {
       const res = await fetch(url, {
         headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(3000),
       })
       if (!res.ok) continue
       const data = await res.json() as any
@@ -71,25 +97,47 @@ function saveOverrideToMemory(override: MediaArtworkOverrideDto): void {
   }
 }
 
-export function saveOverride(override: MediaArtworkOverrideDto): MediaArtworkOverrideDto {
+export async function saveOverride(override: MediaArtworkOverrideDto): Promise<MediaArtworkOverrideDto> {
   saveOverrideToMemory(override)
+
+  const cleanId = String(override.mediaId || override.tmdbId || override.kpId || "").trim()
+  if (cleanId) {
+    try {
+      await fetch(getFirebaseItemUrl(cleanId), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(override),
+        signal: AbortSignal.timeout(4000),
+      })
+    } catch (err) {
+      console.error("[Overrides] Error saving override to Firebase RTDB:", err)
+    }
+  }
   return override
 }
 
-export function deleteOverride(id: string): boolean {
+export async function deleteOverride(id: string): Promise<boolean> {
   const clean = id.trim()
   const found = memoryOverrides.get(clean)
-  if (!found) return false
 
   memoryOverrides.delete(clean)
-  if (found.mediaId) memoryOverrides.delete(found.mediaId)
-  if (found.tmdbId) {
+  if (found?.mediaId) memoryOverrides.delete(found.mediaId)
+  if (found?.tmdbId) {
     memoryOverrides.delete(String(found.tmdbId))
     memoryOverrides.delete(`tmdb_${found.tmdbId}`)
   }
-  if (found.kpId) {
+  if (found?.kpId) {
     memoryOverrides.delete(String(found.kpId))
     memoryOverrides.delete(`kp_${found.kpId}`)
+  }
+
+  try {
+    await fetch(getFirebaseItemUrl(clean), {
+      method: "DELETE",
+      signal: AbortSignal.timeout(4000),
+    })
+  } catch (err) {
+    console.error("[Overrides] Error deleting override from Firebase RTDB:", err)
   }
   return true
 }
@@ -168,3 +216,14 @@ export function applyOverridesToMedia(media: MediaDto): void {
     media.backdropUrl = override.backdropUrl
   }
 }
+
+export function applyOverridesToMediaResponse(response: any): void {
+  if (!response) return
+  const items = response.items || response.results || []
+  if (Array.isArray(items)) {
+    for (const item of items) {
+      applyOverridesToMedia(item)
+    }
+  }
+}
+

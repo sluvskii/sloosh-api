@@ -6,6 +6,7 @@ import type { MediaDetailsDto, MediaResponse } from "../types/models"
 import {
   applyOverridesToDetails,
   applyOverridesToMedia,
+  applyOverridesToMediaResponse,
   getAllOverrides,
   saveOverride,
   deleteOverride,
@@ -45,12 +46,16 @@ const handleSearchOrDiscover = async (c: any) => {
     const cacheKey = `search:${query.toLowerCase().trim()}:${page}`
     const cached = getCached<MediaResponse>(listCache, cacheKey)
     if (cached) {
+      await fetchRemoteOverridesIfNeeded()
+      applyOverridesToMediaResponse(cached)
       return c.json({ status: "success", data: cached })
     }
 
     try {
       const results = await tmdb.search(query, page)
       setCached(listCache, cacheKey, results)
+      await fetchRemoteOverridesIfNeeded()
+      applyOverridesToMediaResponse(results)
       return c.json({ status: "success", data: results })
     } catch (err: any) {
       return c.json({ status: "error", message: err.message || "Search failed" }, 500)
@@ -62,6 +67,8 @@ const handleSearchOrDiscover = async (c: any) => {
     const cacheKey = `discover:${type || "all"}:${genres || ""}:${countries || ""}:${order || ""}:${ratingFrom ?? ""}:${yearFrom ?? ""}:${page}`
     const cached = getCached<MediaResponse>(listCache, cacheKey)
     if (cached) {
+      await fetchRemoteOverridesIfNeeded()
+      applyOverridesToMediaResponse(cached)
       return c.json({ status: "success", data: cached })
     }
 
@@ -78,6 +85,8 @@ const handleSearchOrDiscover = async (c: any) => {
         page,
       })
       setCached(listCache, cacheKey, results)
+      await fetchRemoteOverridesIfNeeded()
+      applyOverridesToMediaResponse(results)
       return c.json({ status: "success", data: results })
     } catch (err: any) {
       return c.json({ status: "error", message: err.message || "Discover failed" }, 500)
@@ -99,12 +108,16 @@ const handlePopular = (defaultType: "movie" | "tv" = "movie") => async (c: any) 
   const cacheKey = `popular:${type}:${page}`
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(cached)
     return c.json({ status: "success", data: cached })
   }
 
   try {
     const results = await tmdb.getPopular(type, page)
     setCached(listCache, cacheKey, results)
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(results)
     return c.json({ status: "success", data: results })
   } catch (err: any) {
     return c.json({ status: "error", message: err.message }, 500)
@@ -123,12 +136,16 @@ const handleTopRated = (defaultType: "movie" | "tv") => async (c: any) => {
   const cacheKey = `top:${type}:${page}`
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(cached)
     return c.json({ status: "success", data: cached })
   }
 
   try {
     const results = await tmdb.getTopRated(type, page)
     setCached(listCache, cacheKey, results)
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(results)
     return c.json({ status: "success", data: results })
   } catch (err: any) {
     return c.json({ status: "error", message: err.message }, 500)
@@ -146,12 +163,16 @@ mediaRouter.get("/trending", async (c) => {
   const cacheKey = `trending:${window}:${page}`
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(cached)
     return c.json({ status: "success", data: cached })
   }
 
   try {
     const results = await tmdb.getTrending("all", window, page)
     setCached(listCache, cacheKey, results)
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(results)
     return c.json({ status: "success", data: results })
   } catch (err: any) {
     return c.json({ status: "error", message: err.message }, 500)
@@ -165,12 +186,16 @@ mediaRouter.get("/cartoons", async (c) => {
   const cacheKey = `cartoons:${page}`
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(cached)
     return c.json({ status: "success", data: cached })
   }
 
   try {
     const results = await tmdb.getCartoons(page)
     setCached(listCache, cacheKey, results)
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(results)
     return c.json({ status: "success", data: results })
   } catch (err: any) {
     return c.json({ status: "error", message: err.message }, 500)
@@ -185,12 +210,16 @@ mediaRouter.get("/anime", async (c) => {
   const cacheKey = `anime:${order}:${page}`
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(cached)
     return c.json({ status: "success", data: cached })
   }
 
   try {
     const results = await tmdb.getAnime(page, order)
     setCached(listCache, cacheKey, results)
+    await fetchRemoteOverridesIfNeeded()
+    applyOverridesToMediaResponse(results)
     return c.json({ status: "success", data: results })
   } catch (err: any) {
     return c.json({ status: "error", message: err.message }, 500)
@@ -628,7 +657,8 @@ mediaRouter.get("/tv/:id/images", handleMediaImages)
 
 // GET /api/v1/overrides & /api/v1/admin/overrides
 const handleGetOverrides = async (c: any) => {
-  await fetchRemoteOverridesIfNeeded()
+  await fetchRemoteOverridesIfNeeded(true)
+  c.header("Cache-Control", "no-cache, no-store, must-revalidate")
   return c.json({ status: "success", data: getAllOverrides() })
 }
 mediaRouter.get("/overrides", handleGetOverrides)
@@ -655,7 +685,7 @@ const handleSaveOverride = async (c: any) => {
       updatedBy: body.updatedBy || "admin",
     }
 
-    saveOverride(item)
+    await saveOverride(item)
 
     // Invalidate detailsCache and listCache immediately
     const idsToInvalidate = [
@@ -679,6 +709,7 @@ const handleSaveOverride = async (c: any) => {
     }
     listCache.clear()
 
+    c.header("Cache-Control", "no-cache, no-store, must-revalidate")
     return c.json({ status: "success", data: item })
   } catch (err: any) {
     return c.json({ status: "error", message: err.message || "Failed to save override" }, 500)
@@ -692,7 +723,7 @@ const handleDeleteOverride = async (c: any) => {
   const id = c.req.param("id")
   if (!id) return c.json({ status: "error", message: "Missing ID" }, 400)
 
-  const deleted = deleteOverride(id)
+  const deleted = await deleteOverride(id)
 
   const idsToInvalidate = [
     id,
@@ -708,6 +739,7 @@ const handleDeleteOverride = async (c: any) => {
   }
   listCache.clear()
 
+  c.header("Cache-Control", "no-cache, no-store, must-revalidate")
   return c.json({ status: "success", data: { deleted } })
 }
 mediaRouter.delete("/admin/overrides/:id", handleDeleteOverride)

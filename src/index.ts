@@ -83,12 +83,16 @@ app.use("/api/*", async (c, next) => {
     c.header("X-Powered-By", "sloosh-edge")
     if (!c.res.headers.has("Cache-Control")) {
       const path = c.req.path
-      if (path.includes("/movie/") || path.includes("/tv/") || path.includes("/person/") || path.includes("/collection/")) {
+      if (path.includes("/overrides")) {
+        c.header("Cache-Control", "no-cache, no-store, must-revalidate")
+      } else if (path.includes("/movie/") || path.includes("/tv/") || path.includes("/media/")) {
+        c.header("Cache-Control", "public, max-age=60, s-maxage=120, stale-while-revalidate=300")
+      } else if (path.includes("/person/") || path.includes("/collection/")) {
         c.header("Cache-Control", "public, max-age=300, s-maxage=86400, stale-while-revalidate=604800")
       } else if (path.includes("/search") || path.includes("/discover")) {
-        c.header("Cache-Control", "public, max-age=60, s-maxage=600, stale-while-revalidate=3600")
+        c.header("Cache-Control", "public, max-age=60, s-maxage=120, stale-while-revalidate=300")
       } else {
-        c.header("Cache-Control", "public, max-age=120, s-maxage=1800, stale-while-revalidate=86400")
+        c.header("Cache-Control", "public, max-age=60, s-maxage=120, stale-while-revalidate=300")
       }
     }
   }
