@@ -49,9 +49,15 @@ function buildHeaders(): Record<string, string> {
   return headers
 }
 
+const TMDB_IMAGE_LANGUAGES = "ru,en,null,uk,be,kk,de,fr,es,it,ja,ko,zh,pt,pl,tr"
+
 function buildUrl(endpoint: string, params: Record<string, string> = {}): string {
   const url = new URL(`${config.tmdb.baseUrl}${endpoint}`)
-  url.searchParams.set("language", config.tmdb.defaultLanguage)
+  const isImagesEndpoint = endpoint.includes("/images")
+  
+  if (!isImagesEndpoint && params.language !== "") {
+    url.searchParams.set("language", config.tmdb.defaultLanguage)
+  }
   
   if (config.tmdb.token && config.tmdb.token.length <= 50) {
     url.searchParams.set("api_key", config.tmdb.token)
@@ -62,6 +68,11 @@ function buildUrl(endpoint: string, params: Record<string, string> = {}): string
       url.searchParams.set(key, value)
     }
   }
+
+  if (params.language === "") {
+    url.searchParams.delete("language")
+  }
+
   return url.toString()
 }
 
@@ -782,7 +793,7 @@ export class TMDBService {
   async getMovieDetails(id: number): Promise<MediaDetailsDto> {
     const data = await tmdbFetch<any>(`/movie/${id}`, {
       append_to_response: "credits,videos,images,recommendations,similar,external_ids,release_dates",
-      include_image_language: "ru,en,null",
+      include_image_language: TMDB_IMAGE_LANGUAGES,
       include_video_language: "ru,en,null",
     })
 
@@ -829,26 +840,36 @@ export class TMDBService {
       logoUrl = formatImageUrl(chosenLogo.file_path, "original") || null
     }
 
-    const availableLogos: MediaImageItemDto[] = logos.map((l: any) => ({
+    const availableLogos: any[] = logos.map((l: any) => ({
       url: formatImageUrl(l.file_path, "original") || "",
       filePath: l.file_path,
+      file_path: l.file_path,
       width: l.width,
       height: l.height,
       aspectRatio: l.aspect_ratio,
+      aspect_ratio: l.aspect_ratio,
       iso6391: l.iso_639_1,
+      iso_639_1: l.iso_639_1,
       voteAverage: l.vote_average,
+      vote_average: l.vote_average,
       voteCount: l.vote_count,
+      vote_count: l.vote_count,
     })).filter((l: any) => Boolean(l.url))
 
-    const availablePosters: MediaImageItemDto[] = (data.images?.posters || []).map((p: any) => ({
+    const availablePosters: any[] = (data.images?.posters || []).map((p: any) => ({
       url: formatImageUrl(p.file_path, "w500") || "",
       filePath: p.file_path,
+      file_path: p.file_path,
       width: p.width,
       height: p.height,
       aspectRatio: p.aspect_ratio,
+      aspect_ratio: p.aspect_ratio,
       iso6391: p.iso_639_1,
+      iso_639_1: p.iso_639_1,
       voteAverage: p.vote_average,
+      vote_average: p.vote_average,
       voteCount: p.vote_count,
+      vote_count: p.vote_count,
     })).filter((p: any) => Boolean(p.url))
 
     // Collection / Franchise
@@ -1014,7 +1035,7 @@ export class TMDBService {
   async getTvDetails(id: number): Promise<MediaDetailsDto> {
     const data = await tmdbFetch<any>(`/tv/${id}`, {
       append_to_response: "credits,videos,images,recommendations,similar,external_ids,content_ratings",
-      include_image_language: "ru,en,null",
+      include_image_language: TMDB_IMAGE_LANGUAGES,
       include_video_language: "ru,en,null",
     })
 
@@ -1061,26 +1082,36 @@ export class TMDBService {
       logoUrl = formatImageUrl(chosenLogo.file_path, "original") || null
     }
 
-    const availableLogos: MediaImageItemDto[] = logos.map((l: any) => ({
+    const availableLogos: any[] = logos.map((l: any) => ({
       url: formatImageUrl(l.file_path, "original") || "",
       filePath: l.file_path,
+      file_path: l.file_path,
       width: l.width,
       height: l.height,
       aspectRatio: l.aspect_ratio,
+      aspect_ratio: l.aspect_ratio,
       iso6391: l.iso_639_1,
+      iso_639_1: l.iso_639_1,
       voteAverage: l.vote_average,
+      vote_average: l.vote_average,
       voteCount: l.vote_count,
+      vote_count: l.vote_count,
     })).filter((l: any) => Boolean(l.url))
 
-    const availablePosters: MediaImageItemDto[] = (data.images?.posters || []).map((p: any) => ({
+    const availablePosters: any[] = (data.images?.posters || []).map((p: any) => ({
       url: formatImageUrl(p.file_path, "w500") || "",
       filePath: p.file_path,
+      file_path: p.file_path,
       width: p.width,
       height: p.height,
       aspectRatio: p.aspect_ratio,
+      aspect_ratio: p.aspect_ratio,
       iso6391: p.iso_639_1,
+      iso_639_1: p.iso_639_1,
       voteAverage: p.vote_average,
+      vote_average: p.vote_average,
       voteCount: p.vote_count,
+      vote_count: p.vote_count,
     })).filter((p: any) => Boolean(p.url))
 
     const networks = (data.networks || []).map((n: any) => ({
@@ -1393,18 +1424,24 @@ export class TMDBService {
   async getMediaImages(id: number, isTv: boolean): Promise<MediaImagesResponseDto> {
     const endpoint = isTv ? `/tv/${id}/images` : `/movie/${id}/images`
     const data = await tmdbFetch<any>(endpoint, {
-      include_image_language: "ru,en,null",
+      include_image_language: TMDB_IMAGE_LANGUAGES,
+      language: "",
     })
 
-    const formatItem = (item: any, size: "original" | "w500" = "original"): MediaImageItemDto => ({
+    const formatItem = (item: any, size: "original" | "w500" = "original"): any => ({
       url: formatImageUrl(item.file_path, size) || "",
       filePath: item.file_path,
+      file_path: item.file_path,
       width: item.width,
       height: item.height,
       aspectRatio: item.aspect_ratio,
+      aspect_ratio: item.aspect_ratio,
       iso6391: item.iso_639_1,
+      iso_639_1: item.iso_639_1,
       voteAverage: item.vote_average,
+      vote_average: item.vote_average,
       voteCount: item.vote_count,
+      vote_count: item.vote_count,
     })
 
     const logos = (data.logos || []).map((l: any) => formatItem(l, "original")).filter((l: any) => Boolean(l.url))

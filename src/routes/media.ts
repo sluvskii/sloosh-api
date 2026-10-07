@@ -535,7 +535,7 @@ mediaRouter.get("/person/:id", async (c) => {
 const handleMediaImages = async (c: any) => {
   const origId = c.req.param("id")
   const path = c.req.path
-  const isTvParam = c.req.query("type") === "tv" || origId.startsWith("tv_") || path.includes("/tv/")
+  let isTv = c.req.query("type") === "tv" || origId.startsWith("tv_") || path.includes("/tv/")
   const isKp = origId.startsWith("kp_")
   const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
   let id = parseInt(rawId, 10)
@@ -545,23 +545,53 @@ const handleMediaImages = async (c: any) => {
 
   try {
     let tmdbId = id
-    let isTv = isTvParam
     if (isKp) {
       const resolved = await resolveTmdbInfoByKp(id)
       if (resolved?.tmdbId) {
         tmdbId = resolved.tmdbId
-        if (resolved.mediaType) {
-          isTv = resolved.mediaType === "tv"
-        }
+        isTv = resolved.isTv
       }
     }
-    const cacheKey = `images:${isTv ? "tv" : "movie"}:${tmdbId}`
+
+    const cacheKey = `images:v3:${isTv ? "tv" : "movie"}:${tmdbId}`
     const cached = getCached<any>(detailsCache, cacheKey)
     if (cached) {
       return c.json({ status: "success", data: cached })
     }
 
-    const images = await tmdb.getMediaImages(tmdbId, isTv)
+    let images: any
+    try {
+      images = await tmdb.getMediaImages(tmdbId, isTv)
+    } catch (firstErr) {
+      // Fallback 1: Maybe it's the other media type (movie vs tv)?
+      try {
+        images = await tmdb.getMediaImages(tmdbId, !isTv)
+        isTv = !isTv
+      } catch {
+        // Fallback 2: If origId wasn't prefixed with "kp_", try resolving as KP ID
+        if (!isKp) {
+          try {
+            const kpInfo = await resolveTmdbInfoByKp(id)
+            if (kpInfo?.tmdbId && kpInfo.tmdbId !== id) {
+              const targetIsTv = kpInfo.isTv
+              try {
+                images = await tmdb.getMediaImages(kpInfo.tmdbId, targetIsTv)
+              } catch {
+                images = await tmdb.getMediaImages(kpInfo.tmdbId, !targetIsTv)
+              }
+              tmdbId = kpInfo.tmdbId
+            } else {
+              throw firstErr
+            }
+          } catch {
+            throw firstErr
+          }
+        } else {
+          throw firstErr
+        }
+      }
+    }
+
     setCached(detailsCache, cacheKey, images)
     return c.json({ status: "success", data: images })
   } catch (err: any) {
