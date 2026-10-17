@@ -462,12 +462,64 @@ export function extractCrew(data: any, isTv: boolean = false): {
   }
 }
 
+export function isTalkShowOrRealityDto(item: MediaDto): boolean {
+  const gids = (item.genres || []).map(g => String(g.id).toLowerCase())
+  if (gids.includes("10767") || gids.includes("10763") || gids.includes("10764")) {
+    return true
+  }
+  const gnames = (item.genres || []).map(g => String(g.name).toLowerCase())
+  for (const n of gnames) {
+    if (n.includes("ток-шоу") || n.includes("talk") || n.includes("реалити") || n.includes("reality") || n.includes("новости") || n.includes("news") || n.includes("интервью")) {
+      return true
+    }
+  }
+  const title = (item.title || item.name || item.originalTitle || "").toLowerCase()
+  const talkPatterns = [
+    "the tonight show", "jimmy kimmel", "the late late show", "the late show with",
+    "late night with", "graham norton", "the daily show", "ellen degeneres",
+    "kelly clarkson", "drew barrymore", "last week tonight", "saturday night live",
+    "good morning america", "entertainment tonight", "inside the actors studio",
+    "hot ones", "73 questions", "actors on actors", "вечерний ургант", "шоу воли",
+    "вдудь", "осторожно: собчак", "что было дальше", "comedy club", "камеди клаб",
+    "голубой огонёк", "голубой огонек", "песня года", "пусть говорят", "прямой эфир",
+    "битва экстрасенсов", "пацанки", "academy awards", "golden globe", "emmy awards", "grammy awards"
+  ]
+  return talkPatterns.some(p => title.includes(p))
+}
+
+export function isTvCreditTalkShowOrReality(c: any): boolean {
+  if (c.media_type !== "tv") return false
+  const gids = Array.isArray(c.genre_ids) ? c.genre_ids.map((id: any) => String(id)) : []
+  if (gids.includes("10767") || gids.includes("10763") || gids.includes("10764")) {
+    return true
+  }
+  const character = (c.character || "").toLowerCase()
+  if (character === "self" || character.startsWith("self -") || character.startsWith("self ") ||
+      character === "himself" || character === "herself" || character.includes("в роли самого себя") ||
+      character.includes("в роли самой себя") || character === "гость" || character === "guest" ||
+      character === "host" || character === "ведущий" || character.includes("cameo") || character.includes("камео")) {
+    return true
+  }
+  const name = (c.name || c.title || "").toLowerCase()
+  const talkPatterns = [
+    "the tonight show", "jimmy kimmel", "the late late show", "the late show with",
+    "late night with", "graham norton", "the daily show", "ellen degeneres",
+    "kelly clarkson", "drew barrymore", "last week tonight", "saturday night live",
+    "good morning america", "entertainment tonight", "inside the actors studio",
+    "hot ones", "73 questions", "actors on actors", "вечерний ургант", "шоу воли",
+    "вдудь", "осторожно: собчак", "что было дальше", "comedy club", "камеди клаб",
+    "голубой огонёк", "голубой огонек", "песня года", "пусть говорят", "прямой эфир",
+    "битва экстрасенсов", "пацанки", "academy awards", "golden globe", "emmy awards", "grammy awards"
+  ]
+  return talkPatterns.some(p => name.includes(p))
+}
+
 export class TMDBService {
   async getTrending(type: "movie" | "tv" | "all" = "all", timeWindow: "day" | "week" = "week", page = 1): Promise<MediaResponse> {
     const data = await tmdbFetch<any>(`/trending/${type}/${timeWindow}`, { page: String(page) })
     const results: MediaDto[] = (data.results || []).map((item: any) => {
       return item.media_type === "tv" || (!item.title && item.name) ? mapRawTv(item) : mapRawMovie(item)
-    }).filter((item: MediaDto) => !item.poster?.includes("null") && item.title.trim().length > 0)
+    }).filter((item: MediaDto) => !item.poster?.includes("null") && item.title.trim().length > 0 && !isTalkShowOrRealityDto(item))
 
     return {
       results,
@@ -483,7 +535,7 @@ export class TMDBService {
   async getPopular(type: "movie" | "tv" = "movie", page = 1): Promise<MediaResponse> {
     const data = await tmdbFetch<any>(`/${type}/popular`, { page: String(page) })
     const results = (data.results || []).map((item: any) => type === "tv" ? mapRawTv(item) : mapRawMovie(item))
-      .filter((item: MediaDto) => item.poster && item.title.trim().length > 0)
+      .filter((item: MediaDto) => item.poster && item.title.trim().length > 0 && (type !== "tv" || !isTalkShowOrRealityDto(item)))
 
     return {
       results,
@@ -499,7 +551,7 @@ export class TMDBService {
   async getTopRated(type: "movie" | "tv" = "movie", page = 1): Promise<MediaResponse> {
     const data = await tmdbFetch<any>(`/${type}/top_rated`, { page: String(page) })
     const results = (data.results || []).map((item: any) => type === "tv" ? mapRawTv(item) : mapRawMovie(item))
-      .filter((item: MediaDto) => item.poster && item.title.trim().length > 0)
+      .filter((item: MediaDto) => item.poster && item.title.trim().length > 0 && (type !== "tv" || !isTalkShowOrRealityDto(item)))
 
     return {
       results,
@@ -1359,7 +1411,7 @@ export class TMDBService {
     const filmography: MediaDto[] = []
 
     const sorted = rawCredits
-      .filter((c: any) => c.poster_path && (c.title || c.name))
+      .filter((c: any) => c.poster_path && (c.title || c.name) && !isTvCreditTalkShowOrReality(c))
       .sort((a: any, b: any) => (b.popularity || 0) - (a.popularity || 0))
 
     for (const c of sorted) {
