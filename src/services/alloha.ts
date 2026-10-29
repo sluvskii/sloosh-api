@@ -23,6 +23,7 @@ export interface ResolveAllohaOptions {
   title?: string | null
   originalTitle?: string | null
   year?: number | null
+  isTv?: boolean
 }
 
 interface QueryResult {
@@ -173,46 +174,63 @@ export async function resolveAlloha(
   imdbId: string | null
   iframeUrl: string | null
 }> {
-  const cacheKey = `${tmdbId}:${options?.kpId ?? ""}:${options?.imdbId ?? ""}:${options?.title ?? ""}:${options?.year ?? ""}`
+  const cacheKey = `${tmdbId}:${options?.kpId ?? ""}:${options?.imdbId ?? ""}:${options?.title ?? ""}:${options?.year ?? ""}:${options?.isTv ?? ""}`
   const cached = allohaResolutionCache.get(cacheKey)
   if (cached) {
     return cached
   }
 
+  const isValidResult = (res: AllohaResponse | null): boolean => {
+    if (!res?.data) return false
+    if (options?.isTv !== undefined) {
+      const isTvResult = res.data.category === 2 || (res.data.seasons_count !== undefined && res.data.seasons_count > 0)
+      if (isTvResult !== options.isTv) return false
+    }
+    return true
+  }
+
+  const categoryParam = options?.isTv !== undefined ? (options.isTv ? 2 : 1) : undefined
   let result: QueryResult = { response: null, usedToken: null }
 
   // 1. Try TMDB ID
   if (tmdbId > 0) {
-    result = await queryAlloha({ tmdb: tmdbId })
+    const q = await queryAlloha({ tmdb: tmdbId, category: categoryParam })
+    if (isValidResult(q.response)) result = q
   }
 
   // 2. Try IMDB ID if TMDB failed
   if (!result.response?.data && options?.imdbId) {
-    result = await queryAlloha({ imdb: options.imdbId })
+    const q = await queryAlloha({ imdb: options.imdbId, category: categoryParam })
+    if (isValidResult(q.response)) result = q
   }
 
   // 3. Try KP ID if available
   if (!result.response?.data && options?.kpId && options.kpId > 0) {
-    result = await queryAlloha({ kp: options.kpId })
+    const q = await queryAlloha({ kp: options.kpId, category: categoryParam })
+    if (isValidResult(q.response)) result = q
   }
 
   // 4. Try title + year
   if (!result.response?.data && options?.title) {
     if (options.year) {
-      result = await queryAlloha({ name: options.title, year: options.year })
+      const q = await queryAlloha({ name: options.title, year: options.year, category: categoryParam })
+      if (isValidResult(q.response)) result = q
     }
     if (!result.response?.data) {
-      result = await queryAlloha({ name: options.title })
+      const q = await queryAlloha({ name: options.title, category: categoryParam })
+      if (isValidResult(q.response)) result = q
     }
   }
 
   // 5. Try original title + year
   if (!result.response?.data && options?.originalTitle && options.originalTitle !== options.title) {
     if (options.year) {
-      result = await queryAlloha({ name: options.originalTitle, year: options.year })
+      const q = await queryAlloha({ name: options.originalTitle, year: options.year, category: categoryParam })
+      if (isValidResult(q.response)) result = q
     }
     if (!result.response?.data) {
-      result = await queryAlloha({ name: options.originalTitle })
+      const q = await queryAlloha({ name: options.originalTitle, category: categoryParam })
+      if (isValidResult(q.response)) result = q
     }
   }
 

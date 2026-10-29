@@ -367,7 +367,7 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
 })
 
 // Helper to attach Alloha streams & normalized IDs with fast timeout guard
-async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number) {
+async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number, isTv: boolean) {
   const imdbId = details.externalIds?.imdb || details.ids?.imdb
   const kpId = details.externalIds?.kp || details.ids?.kp
   const title = details.title || details.name
@@ -382,6 +382,7 @@ async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number) {
       title,
       originalTitle,
       year,
+      isTv,
     })
     const timeoutPromise = new Promise<{ kpId: null; imdbId: null; iframeUrl: null }>((resolve) =>
       setTimeout(() => resolve({ kpId: null, imdbId: null, iframeUrl: null }), 2500)
@@ -438,7 +439,7 @@ async function handleTvDetails(id: number, isKp: boolean): Promise<MediaDetailsD
     }
   }
 
-  await attachAllohaAndIds(details, tmdbId)
+  await attachAllohaAndIds(details, tmdbId, true)
   setCached(detailsCache, cacheKey, JSON.parse(JSON.stringify(details)))
   applyOverridesToDetails(details)
   return details
@@ -487,7 +488,7 @@ async function handleMovieDetails(id: number, isKp: boolean): Promise<MediaDetai
     }
   }
 
-  await attachAllohaAndIds(details, tmdbId)
+  await attachAllohaAndIds(details, tmdbId, false)
   setCached(detailsCache, cacheKey, JSON.parse(JSON.stringify(details)))
   applyOverridesToDetails(details)
   return details
