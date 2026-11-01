@@ -75,6 +75,8 @@ export interface MediaDto {
   poster?: string
   posterUrl?: string
   poster_path?: string
+  textlessPoster?: string | null
+  textlessPosterUrl?: string | null
   backdrop?: string
   backdropUrl?: string
   backdrop_path?: string

@@ -681,6 +681,7 @@ const handleSaveOverride = async (c: any) => {
       kpId: body.kpId ? parseInt(String(body.kpId), 10) : undefined,
       title: body.title || undefined,
       posterUrl: body.posterUrl || undefined,
+      textlessPosterUrl: body.textlessPosterUrl || undefined,
       logoUrl: body.logoUrl || undefined,
       backdropUrl: body.backdropUrl || undefined,
       backdropUrls: Array.isArray(body.backdropUrls) ? body.backdropUrls.filter((u: any) => typeof u === "string" && Boolean(u)) : undefined,

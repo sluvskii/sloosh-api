@@ -7,6 +7,7 @@ import { categoriesRouter } from "./routes/categories"
 import { tmdb } from "./services/tmdb"
 import { resolveTmdbIdByKp } from "./services/alloha"
 import { detailsCache, getCached } from "./services/cache"
+import { getOverride, fetchRemoteOverridesIfNeeded } from "./services/overrides"
 import { extractApiKey, isValidApiKey } from "./middleware/auth"
 import type { MediaDetailsDto } from "./types/models"
 
@@ -158,7 +159,11 @@ app.get("/api/v1/images/tmdb/:size/*", async (c) => {
 
 // Backward compatible Image Proxy
 const handleLogoRequest = async (c: any) => {
-  const rawId = c.req.param("id").replace(/^(tmdb_|kp_)/, "")
+  const paramId = c.req.param("id") || ""
+  const isTv = paramId.startsWith("tv_")
+  const isMovie = paramId.startsWith("movie_")
+  const isKp = paramId.startsWith("kp_")
+  const rawId = paramId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
   const size = c.req.param("size") || "original"
   let id = parseInt(rawId, 10)
   if (isNaN(id)) return c.text("Not found", 404)
@@ -172,54 +177,169 @@ const handleLogoRequest = async (c: any) => {
     return url
   }
 
-  const cached = getCached<MediaDetailsDto>(detailsCache, `movie:${id}`)
-  if (cached?.logo) {
-    const streamed = await streamImageFromUrl(targetLogoUrl(cached.logo))
+  // 1. Curated artwork override
+  await fetchRemoteOverridesIfNeeded()
+  const override = getOverride(paramId) || getOverride(rawId) || getOverride(id)
+  if (override?.logoUrl) {
+    const streamed = await streamImageFromUrl(targetLogoUrl(override.logoUrl))
     if (streamed) return streamed
   }
 
-  try {
-    const movie = await tmdb.getMovieDetails(id)
-    if (movie.logo) {
-      const streamed = await streamImageFromUrl(targetLogoUrl(movie.logo))
+  // 2. Memory / Details Cache
+  const cacheKeys: string[] = []
+  if (isTv) {
+    cacheKeys.push(`tv:v6:${id}`, `tv:${id}`, `movie:v6:${id}`, `movie:${id}`)
+  } else if (isMovie) {
+    cacheKeys.push(`movie:v6:${id}`, `movie:${id}`, `tv:v6:${id}`, `tv:${id}`)
+  } else {
+    cacheKeys.push(`movie:v6:${id}`, `tv:v6:${id}`, `movie:${id}`, `tv:${id}`)
+  }
+  if (isKp) {
+    cacheKeys.unshift(`tv:v6:kp_${id}`, `movie:v6:kp_${id}`)
+  }
+
+  for (const key of cacheKeys) {
+    const cached = getCached<MediaDetailsDto>(detailsCache, key)
+    if (cached?.logo) {
+      const streamed = await streamImageFromUrl(targetLogoUrl(cached.logo))
       if (streamed) return streamed
     }
-  } catch {
-    // Might be TV series
+  }
+
+  // 3. Query TMDB (respecting movie vs tv if inferred, with full fallback)
+  const fetchMethods: Array<() => Promise<MediaDetailsDto>> = []
+  if (isTv) {
+    fetchMethods.push(() => tmdb.getTvDetails(id), () => tmdb.getMovieDetails(id))
+  } else {
+    fetchMethods.push(() => tmdb.getMovieDetails(id), () => tmdb.getTvDetails(id))
+  }
+
+  for (const fetchMethod of fetchMethods) {
     try {
-      const tv = await tmdb.getTvDetails(id)
-      if (tv.logo) {
-        const streamed = await streamImageFromUrl(targetLogoUrl(tv.logo))
+      const item = await fetchMethod()
+      if (item?.logo) {
+        const streamed = await streamImageFromUrl(targetLogoUrl(item.logo))
         if (streamed) return streamed
       }
     } catch {}
+  }
 
-    // Might be Kinopoisk ID -> resolve TMDB ID via Alloha
+  // 4. Might be Kinopoisk ID -> resolve TMDB ID via Alloha
+  try {
     const tmdbId = await resolveTmdbIdByKp(id)
     if (tmdbId) {
-      try {
-        const movie = await tmdb.getMovieDetails(tmdbId)
-        if (movie.logo) {
-          const streamed = await streamImageFromUrl(targetLogoUrl(movie.logo))
-          if (streamed) return streamed
-        }
-      } catch {
+      const kpFetchMethods = isTv
+        ? [() => tmdb.getTvDetails(tmdbId), () => tmdb.getMovieDetails(tmdbId)]
+        : [() => tmdb.getMovieDetails(tmdbId), () => tmdb.getTvDetails(tmdbId)]
+
+      for (const fetchMethod of kpFetchMethods) {
         try {
-          const tv = await tmdb.getTvDetails(tmdbId)
-          if (tv.logo) {
-            const streamed = await streamImageFromUrl(targetLogoUrl(tv.logo))
+          const item = await fetchMethod()
+          if (item?.logo) {
+            const streamed = await streamImageFromUrl(targetLogoUrl(item.logo))
             if (streamed) return streamed
           }
         } catch {}
       }
     }
-  }
+  } catch {}
 
   return c.text("Logo not found", 404)
 }
 
 app.get("/api/v1/images/logos/:id", handleLogoRequest)
 app.get("/api/v1/images/logos/:id/:size", handleLogoRequest)
+
+// Textless Poster Proxy (for clean catalog cards when logos mode is active)
+const handleTextlessPosterRequest = async (c: any) => {
+  const paramId = c.req.param("id") || ""
+  const isTv = paramId.startsWith("tv_")
+  const isMovie = paramId.startsWith("movie_")
+  const isKp = paramId.startsWith("kp_")
+  const rawId = paramId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
+  const size = c.req.param("size") || "w500"
+  let id = parseInt(rawId, 10)
+  if (isNaN(id)) return c.text("Not found", 404)
+
+  const targetPosterUrl = (url: string) => {
+    if (!url) return url
+    if (url.includes("/t/p/")) {
+      return url.replace(/\/t\/p\/[^\/]+/, `/t/p/${size}`)
+    }
+    return url
+  }
+
+  // 1. Curated artwork override
+  await fetchRemoteOverridesIfNeeded()
+  const override = getOverride(paramId) || getOverride(rawId) || getOverride(id)
+  if (override?.textlessPosterUrl) {
+    const streamed = await streamImageFromUrl(targetPosterUrl(override.textlessPosterUrl))
+    if (streamed) return streamed
+  }
+
+  // 2. Memory / Details Cache
+  const cacheKeys: string[] = []
+  if (isTv) {
+    cacheKeys.push(`tv:v6:${id}`, `tv:${id}`, `movie:v6:${id}`, `movie:${id}`)
+  } else if (isMovie) {
+    cacheKeys.push(`movie:v6:${id}`, `movie:${id}`, `tv:v6:${id}`, `tv:${id}`)
+  } else {
+    cacheKeys.push(`movie:v6:${id}`, `tv:v6:${id}`, `movie:${id}`, `tv:${id}`)
+  }
+  if (isKp) {
+    cacheKeys.unshift(`tv:v6:kp_${id}`, `movie:v6:kp_${id}`)
+  }
+
+  for (const key of cacheKeys) {
+    const cached = getCached<MediaDetailsDto>(detailsCache, key)
+    const tp = cached?.textlessPoster || cached?.textlessPosterUrl
+    if (tp) {
+      const streamed = await streamImageFromUrl(targetPosterUrl(tp))
+      if (streamed) return streamed
+    }
+  }
+
+  // 3. Resolve from TMDB (prefer textless poster, fallback to standard poster)
+  const resolvePosterFromMedia = async (targetId: number, preferTv: boolean): Promise<string | null> => {
+    const fetchMethods = preferTv
+      ? [() => tmdb.getTvDetails(targetId), () => tmdb.getMovieDetails(targetId)]
+      : [() => tmdb.getMovieDetails(targetId), () => tmdb.getTvDetails(targetId)]
+
+    let fallbackStandardPoster: string | null = null
+
+    for (const fetchFn of fetchMethods) {
+      try {
+        const item = await fetchFn()
+        const textless = item?.textlessPoster || item?.textlessPosterUrl
+        if (textless) return textless
+        if (!fallbackStandardPoster && (item?.poster || item?.posterUrl)) {
+          fallbackStandardPoster = item.poster || item.posterUrl || null
+        }
+      } catch {}
+    }
+    return fallbackStandardPoster
+  }
+
+  let foundUrl = await resolvePosterFromMedia(id, isTv)
+  if (!foundUrl) {
+    try {
+      const tmdbId = await resolveTmdbIdByKp(id)
+      if (tmdbId) {
+        foundUrl = await resolvePosterFromMedia(tmdbId, isTv)
+      }
+    } catch {}
+  }
+
+  if (foundUrl) {
+    const streamed = await streamImageFromUrl(targetPosterUrl(foundUrl))
+    if (streamed) return streamed
+  }
+
+  return c.text("Poster not found", 404)
+}
+
+app.get("/api/v1/images/posters/:id/textless", handleTextlessPosterRequest)
+app.get("/api/v1/images/posters/:id/:size/textless", handleTextlessPosterRequest)
 
 app.get("/api/v1/images/backdrops/:id/:size", async (c) => {
   const rawId = c.req.param("id").replace(/^(tmdb_|kp_)/, "")

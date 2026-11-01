@@ -929,6 +929,12 @@ export class TMDBService {
       vote_count: p.vote_count,
     })).filter((p: any) => Boolean(p.url))
 
+    const textlessPosters = (data.images?.posters || []).filter((p: any) => !p.iso_639_1 || p.iso_639_1 === "" || p.iso_639_1 === "xx")
+    textlessPosters.sort((a: any, b: any) => ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0)))
+    const chosenTextless = textlessPosters[0]
+    const textlessPosterUrl = chosenTextless?.file_path ? formatImageUrl(chosenTextless.file_path, "w500") || null : null
+
+
     // Collection / Franchise
     let collection: MovieCollectionDto | null = null
     if (data.belongs_to_collection?.id) {
@@ -1068,6 +1074,8 @@ export class TMDBService {
       duration: data.runtime || undefined,
       countries: (data.production_countries || []).map(localizeCountry).filter(Boolean),
       logo: logoUrl,
+      textlessPoster: textlessPosterUrl,
+      textlessPosterUrl: textlessPosterUrl,
       availableLogos: availableLogos.length > 0 ? availableLogos : undefined,
       availablePosters: availablePosters.length > 0 ? availablePosters : undefined,
       cast,
@@ -1172,6 +1180,12 @@ export class TMDBService {
       voteCount: p.vote_count,
       vote_count: p.vote_count,
     })).filter((p: any) => Boolean(p.url))
+
+
+    const textlessPosters = (data.images?.posters || []).filter((p: any) => !p.iso_639_1 || p.iso_639_1 === "" || p.iso_639_1 === "xx")
+    textlessPosters.sort((a: any, b: any) => ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0)))
+    const chosenTextless = textlessPosters[0]
+    const textlessPosterUrl = chosenTextless?.file_path ? formatImageUrl(chosenTextless.file_path, "w500") || null : null
 
     const networks = (data.networks || []).map((n: any) => ({
       id: n.id,
@@ -1295,6 +1309,8 @@ export class TMDBService {
       duration,
       countries: (data.origin_country || (data.production_countries ? data.production_countries.map((c: any) => c.iso_3166_1 || c.name) : [])).map(localizeCountry).filter(Boolean),
       logo: logoUrl,
+      textlessPoster: textlessPosterUrl,
+      textlessPosterUrl: textlessPosterUrl,
       availableLogos: availableLogos.length > 0 ? availableLogos : undefined,
       availablePosters: availablePosters.length > 0 ? availablePosters : undefined,
       cast,

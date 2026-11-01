@@ -6,6 +6,7 @@ export interface MediaArtworkOverrideDto {
   tmdbId?: number | null
   title?: string | null
   posterUrl?: string | null
+  textlessPosterUrl?: string | null
   logoUrl?: string | null
   backdropUrl?: string | null
   backdropUrls?: string[] | null
@@ -186,6 +187,10 @@ export function applyOverridesToDetails(details: MediaDetailsDto): void {
     details.poster = override.posterUrl
     details.posterUrl = override.posterUrl
   }
+  if (override.textlessPosterUrl) {
+    details.textlessPoster = override.textlessPosterUrl
+    details.textlessPosterUrl = override.textlessPosterUrl
+  }
   if (override.backdropUrl) {
     details.backdrop = override.backdropUrl
     details.backdropUrl = override.backdropUrl
@@ -218,6 +223,10 @@ export function applyOverridesToMedia(media: MediaDto): void {
   if (override.posterUrl) {
     media.poster = override.posterUrl
     media.posterUrl = override.posterUrl
+  }
+  if (override.textlessPosterUrl) {
+    media.textlessPoster = override.textlessPosterUrl
+    media.textlessPosterUrl = override.textlessPosterUrl
   }
   if (override.backdropUrl) {
     media.backdrop = override.backdropUrl
