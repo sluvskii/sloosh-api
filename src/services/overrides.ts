@@ -223,6 +223,9 @@ export function applyOverridesToMedia(media: MediaDto): void {
     media.backdrop = override.backdropUrl
     media.backdropUrl = override.backdropUrl
   }
+  if (override.logoUrl) {
+    media.logo = override.logoUrl
+  }
 }
 
 export function applyOverridesToMediaResponse(response: any): void {

@@ -78,6 +78,7 @@ export interface MediaDto {
   backdrop?: string
   backdropUrl?: string
   backdrop_path?: string
+  logo?: string | null
   genres?: Array<{ id: string | number; name: string }>
   countries?: string[]
   externalIds?: {

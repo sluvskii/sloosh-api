@@ -157,39 +157,69 @@ app.get("/api/v1/images/tmdb/:size/*", async (c) => {
 })
 
 // Backward compatible Image Proxy
-app.get("/api/v1/images/logos/:id/original", async (c) => {
+const handleLogoRequest = async (c: any) => {
   const rawId = c.req.param("id").replace(/^(tmdb_|kp_)/, "")
+  const size = c.req.param("size") || "original"
   let id = parseInt(rawId, 10)
   if (isNaN(id)) return c.text("Not found", 404)
 
+  const isSmall = size === "small" || size === "w300" || size === "w185" || size === "w154"
+  const targetLogoUrl = (url: string) => {
+    if (!url) return url
+    if (isSmall) {
+      return url.replace("/original/", "/w300/").replace(/\/w\d+\//, "/w300/")
+    }
+    return url
+  }
+
   const cached = getCached<MediaDetailsDto>(detailsCache, `movie:${id}`)
   if (cached?.logo) {
-    const streamed = await streamImageFromUrl(cached.logo)
+    const streamed = await streamImageFromUrl(targetLogoUrl(cached.logo))
     if (streamed) return streamed
   }
 
   try {
     const movie = await tmdb.getMovieDetails(id)
     if (movie.logo) {
-      const streamed = await streamImageFromUrl(movie.logo)
+      const streamed = await streamImageFromUrl(targetLogoUrl(movie.logo))
       if (streamed) return streamed
     }
   } catch {
+    // Might be TV series
+    try {
+      const tv = await tmdb.getTvDetails(id)
+      if (tv.logo) {
+        const streamed = await streamImageFromUrl(targetLogoUrl(tv.logo))
+        if (streamed) return streamed
+      }
+    } catch {}
+
     // Might be Kinopoisk ID -> resolve TMDB ID via Alloha
     const tmdbId = await resolveTmdbIdByKp(id)
     if (tmdbId) {
       try {
         const movie = await tmdb.getMovieDetails(tmdbId)
         if (movie.logo) {
-          const streamed = await streamImageFromUrl(movie.logo)
+          const streamed = await streamImageFromUrl(targetLogoUrl(movie.logo))
           if (streamed) return streamed
         }
-      } catch {}
+      } catch {
+        try {
+          const tv = await tmdb.getTvDetails(tmdbId)
+          if (tv.logo) {
+            const streamed = await streamImageFromUrl(targetLogoUrl(tv.logo))
+            if (streamed) return streamed
+          }
+        } catch {}
+      }
     }
   }
 
   return c.text("Logo not found", 404)
-})
+}
+
+app.get("/api/v1/images/logos/:id", handleLogoRequest)
+app.get("/api/v1/images/logos/:id/:size", handleLogoRequest)
 
 app.get("/api/v1/images/backdrops/:id/:size", async (c) => {
   const rawId = c.req.param("id").replace(/^(tmdb_|kp_)/, "")
