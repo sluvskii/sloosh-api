@@ -71,9 +71,6 @@ function normalizeStreamUrl(urlString: string): string {
   if (str.startsWith("//")) {
     str = "https:" + str
   }
-  if (!str.includes("vp") && !str.includes("&vp") && !str.includes("?vp")) {
-    str += str.includes("?") ? "&vp" : "?vp"
-  }
   return str
 }
 
