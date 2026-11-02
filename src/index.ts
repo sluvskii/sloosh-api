@@ -5,6 +5,7 @@ import { config } from "./config"
 import { mediaRouter } from "./routes/media"
 import { categoriesRouter } from "./routes/categories"
 import { streamsRouter } from "./routes/streams"
+import { scrapersRouter } from "./routes/scrapers"
 import { tmdb } from "./services/tmdb"
 import { resolveTmdbIdByKp } from "./services/alloha"
 import { detailsCache, getCached } from "./services/cache"
@@ -107,6 +108,8 @@ app.route("/api/v1", categoriesRouter)
 app.route("/api/v2", categoriesRouter)
 app.route("/api/v1", streamsRouter)
 app.route("/api/v2", streamsRouter)
+app.route("/api/v1/scrapers", scrapersRouter)
+app.route("/api/v2/scrapers", scrapersRouter)
 
 // Dynamic Stream Configuration Endpoint (provides active streaming balancer tokens to authenticated apps)
 const streamConfigHandler = (c: any) => {
