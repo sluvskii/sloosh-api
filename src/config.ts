@@ -2,6 +2,8 @@ export const config = {
   port: parseInt(process.env.PORT || "3000", 10),
   apiKey: (process.env.SLOOSH_API_KEY || process.env.API_KEY || "sloosh_app_sec_v2_9f4b1e8a3c20").trim(),
   allowedApiKeys: Array.from(new Set(["sloosh_app_sec_v1_8f93e14b2d07", "sloosh_app_sec_v2_9f4b1e8a3c20", ...(process.env.ALLOWED_API_KEYS ? process.env.ALLOWED_API_KEYS.split(",").map((k: string) => k.trim()) : [])])).filter(Boolean) as string[],
+  hmacSecret: (process.env.SLOOSH_HMAC_SECRET || "sloosh_hmac_sec_2026_9f4b1e8a3c20").trim(),
+  firebaseProjectId: (process.env.FIREBASE_PROJECT_ID || "sloosh-77434").trim(),
   tmdb: {
     baseUrl: "https://api.themoviedb.org/3",
     imageBaseUrl: process.env.IMAGES_BASE_URL || "https://api.sloosh.workers.dev/api/v1/images/tmdb",

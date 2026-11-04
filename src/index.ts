@@ -9,6 +9,7 @@ import { resolveTmdbIdByKp } from "./services/alloha"
 import { detailsCache, getCached } from "./services/cache"
 import { getOverride, fetchRemoteOverridesIfNeeded } from "./services/overrides"
 import { extractApiKey, isValidApiKey } from "./middleware/auth"
+import { securityMiddleware } from "./middleware/security"
 import type { MediaDetailsDto } from "./types/models"
 
 const app = new Hono()
@@ -18,7 +19,7 @@ app.use("*", logger())
 app.use("*", cors({
   origin: "*",
   allowMethods: ["GET", "POST", "OPTIONS"],
-  allowHeaders: ["Content-Type", "Authorization", "X-API-KEY", "X-API-Key", "x-api-key"],
+  allowHeaders: ["Content-Type", "Authorization", "X-API-KEY", "X-API-Key", "x-api-key", "X-Sloosh-Timestamp", "X-Sloosh-Nonce", "X-Sloosh-Signature"],
 }))
 
 // Security Headers
@@ -50,30 +51,8 @@ app.get("/", (c) => c.json({
 
 app.get("/health", (c) => c.json({ status: "ok" }))
 
-// Authentication Middleware for API endpoints (protects catalog, media metadata, and streams)
-app.use("/api/*", async (c, next) => {
-  if (c.req.method === "OPTIONS") {
-    return next()
-  }
-
-  // Public image streaming proxy routes (bypasses ISP blocks, does not expose metadata)
-  if (c.req.path.startsWith("/api/v1/images/")) {
-    return next()
-  }
-
-  const apiKey = extractApiKey(c)
-  if (!isValidApiKey(apiKey)) {
-    return c.json(
-      {
-        status: "error",
-        message: "Unauthorized: Invalid or missing API key. Access to sloosh API is restricted.",
-      },
-      401
-    )
-  }
-
-  return next()
-})
+// Security Middleware for API endpoints (HMAC + Firebase JWT + Legacy fallback)
+app.use("/api/*", securityMiddleware)
 
 // Edge CDN Caching Middleware for sub-50ms responses & rate-limit protection
 app.use("/api/*", async (c, next) => {
