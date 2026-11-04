@@ -4,7 +4,6 @@ import { logger } from "hono/logger"
 import { config } from "./config"
 import { mediaRouter } from "./routes/media"
 import { categoriesRouter } from "./routes/categories"
-import { streamsRouter } from "./routes/streams"
 import { tmdb } from "./services/tmdb"
 import { resolveTmdbIdByKp } from "./services/alloha"
 import { detailsCache, getCached } from "./services/cache"
@@ -105,8 +104,6 @@ app.route("/api/v1", mediaRouter)
 app.route("/api/v2", mediaRouter)
 app.route("/api/v1", categoriesRouter)
 app.route("/api/v2", categoriesRouter)
-app.route("/api/v1", streamsRouter)
-app.route("/api/v2", streamsRouter)
 
 // Dynamic Stream Configuration Endpoint (provides active streaming balancer tokens to authenticated apps)
 const streamConfigHandler = (c: any) => {
