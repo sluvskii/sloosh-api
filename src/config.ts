@@ -1,9 +1,22 @@
 export const config = {
   port: parseInt(process.env.PORT || "3000", 10),
-  apiKey: (process.env.SLOOSH_API_KEY || process.env.API_KEY || "sloosh_app_sec_v2_9f4b1e8a3c20").trim(),
-  allowedApiKeys: Array.from(new Set(["sloosh_app_sec_v1_8f93e14b2d07", "sloosh_app_sec_v2_9f4b1e8a3c20", ...(process.env.ALLOWED_API_KEYS ? process.env.ALLOWED_API_KEYS.split(",").map((k: string) => k.trim()) : [])])).filter(Boolean) as string[],
-  hmacSecret: (process.env.SLOOSH_HMAC_SECRET || "sloosh_hmac_sec_2026_9f4b1e8a3c20").trim(),
   firebaseProjectId: (process.env.FIREBASE_PROJECT_ID || "sloosh-77434").trim(),
+  // Zero-static-secrets model: the only API credential is a verified Firebase ID token.
+  // No master key, no HMAC secret, nothing hardcoded — having the source yields nothing.
+  // Temporary migration flag: while true, previously distributed legacy keys are still accepted
+  // so old client builds keep working until the new client rollout completes. NEVER hardcode keys here.
+  legacyKeyGrace: (process.env.LEGACY_KEY_GRACE || "").trim().toLowerCase() === "true",
+  legacyAllowedApiKeys: (process.env.LEGACY_ALLOWED_API_KEYS || "")
+    .split(",")
+    .map((k: string) => k.trim())
+    .filter(Boolean) as string[],
+  // UIDs allowed to call admin endpoints (CSV). Verified against the Firebase JWT `sub` claim.
+  adminUids: (process.env.ADMIN_UIDS || "")
+    .split(",")
+    .map((u: string) => u.trim())
+    .filter(Boolean) as string[],
+  // Firebase App Check handling: off | monitor | enforce
+  appCheckMode: ((process.env.APPCHECK_MODE || "off").trim().toLowerCase() || "off") as "off" | "monitor" | "enforce",
   tmdb: {
     baseUrl: "https://api.themoviedb.org/3",
     imageBaseUrl: process.env.IMAGES_BASE_URL || "https://api.sloosh.workers.dev/api/v1/images/tmdb",

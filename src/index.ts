@@ -8,8 +8,8 @@ import { tmdb } from "./services/tmdb"
 import { resolveTmdbIdByKp } from "./services/alloha"
 import { detailsCache, getCached } from "./services/cache"
 import { getOverride, fetchRemoteOverridesIfNeeded } from "./services/overrides"
-import { extractApiKey, isValidApiKey } from "./middleware/auth"
 import { securityMiddleware } from "./middleware/security"
+import { rateLimitMiddleware } from "./middleware/rateLimit"
 import type { MediaDetailsDto } from "./types/models"
 
 const app = new Hono()
@@ -19,7 +19,7 @@ app.use("*", logger())
 app.use("*", cors({
   origin: "*",
   allowMethods: ["GET", "POST", "OPTIONS"],
-  allowHeaders: ["Content-Type", "Authorization", "X-API-KEY", "X-API-Key", "x-api-key", "X-Sloosh-Timestamp", "X-Sloosh-Nonce", "X-Sloosh-Signature"],
+  allowHeaders: ["Content-Type", "Authorization", "X-Firebase-AppCheck", "X-API-Key", "x-api-key"],
 }))
 
 // Security Headers
@@ -51,8 +51,11 @@ app.get("/", (c) => c.json({
 
 app.get("/health", (c) => c.json({ status: "ok" }))
 
-// Security Middleware for API endpoints (HMAC + Firebase JWT + Legacy fallback)
+// Security Middleware for API endpoints (Firebase JWT + App Check + admin guard)
 app.use("/api/*", securityMiddleware)
+
+// Per-UID/IP rate limiting (balancer tokens & scraper payloads are tightly capped)
+app.use("/api/*", rateLimitMiddleware)
 
 // Edge CDN Caching Middleware for sub-50ms responses & rate-limit protection
 app.use("/api/*", async (c, next) => {
@@ -65,6 +68,9 @@ app.use("/api/*", async (c, next) => {
       const path = c.req.path
       if (path.includes("/overrides")) {
         c.header("Cache-Control", "no-cache, no-store, must-revalidate")
+      } else if (path.includes("/config/") || path.includes("/scrapers/")) {
+        // Balancer tokens and scraper payloads must never sit in a shared CDN cache
+        c.header("Cache-Control", "private, no-store, must-revalidate")
       } else if (path.includes("/movie/") || path.includes("/tv/") || path.includes("/media/")) {
         c.header("Cache-Control", "public, max-age=60, s-maxage=120, stale-while-revalidate=300")
       } else if (path.includes("/person/") || path.includes("/collection/")) {
@@ -84,9 +90,11 @@ app.route("/api/v2", mediaRouter)
 app.route("/api/v1", categoriesRouter)
 app.route("/api/v2", categoriesRouter)
 
-// Dynamic Stream Configuration Endpoint (provides active streaming balancer tokens to authenticated apps)
+// Dynamic Stream Configuration Endpoint (balancer token pool, signed-in clients only).
+// Tokens are client-IP-scoped by the balancer and must never be cached — neither shared CDN
+// nor any intermediate — so this responds with no-store and requires a valid Firebase ID token.
 const streamConfigHandler = (c: any) => {
-  c.header("Cache-Control", "public, max-age=60, s-maxage=300, stale-while-revalidate=600")
+  c.header("Cache-Control", "private, no-store, must-revalidate")
   return c.json({
     status: "success",
     data: {

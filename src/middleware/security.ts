@@ -1,8 +1,6 @@
 import type { Context, Next } from "hono"
 import { createRemoteJWKSet, jwtVerify } from "jose"
-import { LRUCache } from "lru-cache"
 import { config } from "../config"
-import { extractApiKey, isValidApiKey } from "./auth"
 
 // Google Public JWKS for Firebase ID Tokens
 const GOOGLE_JWKS_URL = new URL(
@@ -12,51 +10,38 @@ const googleJwks = createRemoteJWKSet(GOOGLE_JWKS_URL, {
   cacheMaxAge: 6 * 60 * 60 * 1000, // 6 hours
 })
 
-// LRU Cache for Nonces to prevent replay attacks (120-second TTL)
-const nonceCache = new LRUCache<string, boolean>({
-  max: 50000,
-  ttl: 120 * 1000, // 120 seconds
+// Firebase App Check JWKS — DeviceCheck/App Attest tokens are exchanged (client-side)
+// for short-lived App Check JWTs, signed by Google and verifiable with this key set.
+const APPCHECK_JWKS_URL = new URL("https://firebaseappcheck.googleapis.com/v1/jwks")
+const appCheckJwks = createRemoteJWKSet(APPCHECK_JWKS_URL, {
+  cacheMaxAge: 60 * 60 * 1000, // 1 hour
 })
 
 /**
- * Computes HMAC-SHA256 hex digest using Web Crypto API (supported on Vercel Edge, Cloudflare, Bun, Node)
+ * Extracts the legacy API key (X-API-Key / Authorization: Bearer) used ONLY by the
+ * temporary migration grace path. No key is hardcoded anywhere — the allowlist comes
+ * from the LEGACY_ALLOWED_API_KEYS env variable and dies together with the flag.
  */
-async function computeHmacSha256(keyStr: string, message: string): Promise<string> {
-  const enc = new TextEncoder()
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(keyStr),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  )
-  const signature = await crypto.subtle.sign("HMAC", key, enc.encode(message))
-  return Array.from(new Uint8Array(signature))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("")
-}
-
-/**
- * Constant-time string comparison to prevent timing attacks
- */
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false
-  let result = 0
-  for (let i = 0; i < a.length; i++) {
-    result |= a.charCodeAt(i) ^ b.charCodeAt(i)
+function extractLegacyApiKey(c: Context): string | null {
+  const xApiKey = c.req.header("X-API-Key") || c.req.header("x-api-key") || c.req.header("X-Api-Key")
+  if (xApiKey) return xApiKey.trim()
+  const authHeader = c.req.header("Authorization") || c.req.header("authorization")
+  if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
+    return authHeader.slice(7).trim()
   }
-  return result === 0
+  return null
 }
 
 /**
- * Multi-layer Security Middleware:
- * 1. Verifies dynamic HMAC-SHA256 signature (Method, Path, Timestamp, Nonce)
- * 2. Enforces timestamp drift protection (within 60 seconds)
- * 3. Enforces single-use Nonce (prevents replay attacks)
- * 4. Verifies genuine Google Firebase ID Token (cryptographic RS256 JWT)
- * 5. Supports graceful fallback to allowed legacy API keys during migration
+ * Single-layer Security Middleware (zero static secrets):
+ * 1. Requires a cryptographically valid Firebase ID token (RS256, Google JWKS) on every /api route.
+ *    The token is per-user, short-lived (~1h), refreshed by the client, and revocable per account.
+ * 2. Optional Firebase App Check verification (DeviceCheck attestation) in off | monitor | enforce modes.
+ * 3. Server-side admin guard: write access to media artwork overrides requires a UID whitelisted in ADMIN_UIDS.
+ * 4. Temporary legacy-key grace branch (LEGACY_KEY_GRACE=true) keeps old client builds working
+ *    during the rollout window; the allowlist lives only in env and is removed together with the flag.
  */
-export async function securityMiddleware(c: Context, next: Next) {
+export async function securityMiddleware(c: Context, next: Next): Promise<void | Response> {
   if (c.req.method === "OPTIONS") {
     return next()
   }
@@ -66,77 +51,86 @@ export async function securityMiddleware(c: Context, next: Next) {
     return next()
   }
 
-  // 1. Check for modern dynamic credentials
-  const timestampHeader = c.req.header("X-Sloosh-Timestamp")
-  const nonceHeader = c.req.header("X-Sloosh-Nonce")
-  const signatureHeader = c.req.header("X-Sloosh-Signature")
   const authHeader = c.req.header("Authorization") || c.req.header("authorization")
 
-  const hasModernHeaders = Boolean(timestampHeader && nonceHeader && signatureHeader)
-
-  if (hasModernHeaders) {
-    const rawTimestamp = parseInt(timestampHeader!, 10)
-    if (isNaN(rawTimestamp)) {
-      return c.json({ status: "error", message: "Unauthorized: Invalid timestamp." }, 401)
+  // 1. Firebase ID token is the only API credential
+  if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
+    const idToken = authHeader.slice(7).trim()
+    try {
+      const { payload } = await jwtVerify(idToken, googleJwks, {
+        issuer: `https://securetoken.google.com/${config.firebaseProjectId}`,
+        audience: config.firebaseProjectId,
+      })
+      c.set("authUser", payload)
+    } catch (err: any) {
+      return c.json(
+        { status: "error", message: `Unauthorized: Invalid Firebase token (${err?.message || "verification failed"}).` },
+        401
+      )
     }
 
-    // Convert milliseconds to seconds if needed
-    const timestampSec = rawTimestamp > 10_000_000_000 ? Math.floor(rawTimestamp / 1000) : rawTimestamp
-    const currentSec = Math.floor(Date.now() / 1000)
-
-    // A. Timestamp drift check (+/- 60 seconds)
-    if (Math.abs(currentSec - timestampSec) > 60) {
-      return c.json({ status: "error", message: "Unauthorized: Request timestamp expired or invalid." }, 401)
-    }
-
-    // B. Replay attack check: Nonce must be unique within TTL window
-    const nonce = nonceHeader!.trim()
-    if (nonce.length < 8 || nonceCache.has(nonce)) {
-      return c.json({ status: "error", message: "Unauthorized: Replay attack detected. Nonce reused." }, 401)
-    }
-    nonceCache.set(nonce, true)
-
-    // C. HMAC signature check: METHOD:PATH:TIMESTAMP:NONCE
-    const normalizedMethod = c.req.method.toUpperCase()
-    const normalizedPath = c.req.path
-    const message = `${normalizedMethod}:${normalizedPath}:${rawTimestamp}:${nonce}`
-    const expectedSignature = await computeHmacSha256(config.hmacSecret, message)
-
-    if (!constantTimeEqual(signatureHeader!.trim().toLowerCase(), expectedSignature.toLowerCase())) {
-      return c.json({ status: "error", message: "Unauthorized: Invalid request signature." }, 401)
-    }
-
-    // D. Firebase ID Token check (if provided or required)
-    if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
-      const idToken = authHeader.slice(7).trim()
-      try {
-        const { payload } = await jwtVerify(idToken, googleJwks, {
-          issuer: `https://securetoken.google.com/${config.firebaseProjectId}`,
-          audience: config.firebaseProjectId,
-        })
-        c.set("authUser", payload)
-      } catch (err: any) {
-        // If Bearer token is invalid/expired
-        return c.json({ status: "error", message: `Unauthorized: Invalid Firebase token (${err?.message || "verification failed"}).` }, 401)
+    // 2. Firebase App Check (device attestation)
+    if (config.appCheckMode !== "off") {
+      const appCheckToken = c.req.header("X-Firebase-AppCheck")
+      if (appCheckToken) {
+        try {
+          await jwtVerify(appCheckToken, appCheckJwks, {
+            issuer: `https://firebaseappcheck.googleapis.com/${config.firebaseProjectId}`,
+            audience: config.firebaseProjectId,
+          })
+        } catch (err: any) {
+          if (config.appCheckMode === "enforce") {
+            return c.json(
+              { status: "error", message: `Unauthorized: Invalid App Check token (${err?.message || "verification failed"}).` },
+              401
+            )
+          }
+          console.warn(`[AppCheck:monitor] Invalid App Check token: ${err?.message || "unknown"}`)
+        }
+      } else {
+        if (config.appCheckMode === "enforce") {
+          return c.json({ status: "error", message: "Unauthorized: App Check token required." }, 401)
+        }
+        console.warn(`[AppCheck:monitor] Missing App Check token on ${c.req.method} ${c.req.path}`)
       }
     }
-
-    // Request is fully authenticated via modern secure pipeline!
+  } else if (config.legacyKeyGrace) {
+    // 2b. Temporary legacy grace branch — old builds during the migration window.
+    //     Serves public data only: without a verified identity the admin guard below still blocks writes.
+    const legacyKey = extractLegacyApiKey(c)
+    if (!(legacyKey && config.legacyAllowedApiKeys.includes(legacyKey))) {
+      return c.json(
+        {
+          status: "error",
+          message: "Unauthorized: Access to sloosh API is restricted. Sign in to continue.",
+        },
+        401
+      )
+    }
+    c.header("X-Sloosh-Key-Deprecated", "true")
+    if (c.req.method !== "GET" && c.req.path.includes("/overrides")) {
+      return c.json({ status: "error", message: "Forbidden: Admin privileges required." }, 403)
+    }
     return next()
+  } else {
+    // No Bearer and (no grace or key mismatch)
+    return c.json(
+      {
+        status: "error",
+        message: "Unauthorized: Access to sloosh API is restricted. Sign in to continue.",
+      },
+      401
+    )
   }
 
-  // 2. Dual-mode fallback: check legacy API key (for testing and backward compatibility)
-  const legacyApiKey = extractApiKey(c)
-  if (legacyApiKey && isValidApiKey(legacyApiKey)) {
-    // Valid legacy API key accepted during grace period
-    return next()
+  // 3. Admin guard: mutating artwork overrides is an admin-only operation.
+  //    (GET /admin/overrides stays readable by every signed-in client — it drives curated artwork.)
+  if (c.req.method !== "GET" && c.req.path.includes("/overrides")) {
+    const uid = (c.get("authUser") as any)?.sub
+    if (!uid || !config.adminUids.includes(uid)) {
+      return c.json({ status: "error", message: "Forbidden: Admin privileges required." }, 403)
+    }
   }
 
-  return c.json(
-    {
-      status: "error",
-      message: "Unauthorized: Access to sloosh API is restricted. Valid authentication required.",
-    },
-    401
-  )
+  return next()
 }
