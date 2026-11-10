@@ -44,11 +44,12 @@ export async function securityMiddleware(c: Context, next: Next): Promise<void |
     const { payload } = await jwtVerify(idToken, googleJwks, {
       issuer: `https://securetoken.google.com/${config.firebaseProjectId}`,
       audience: config.firebaseProjectId,
+      algorithms: ["RS256"],
     })
     c.set("authUser", payload)
-  } catch (err: any) {
+  } catch {
     return c.json(
-      { status: "error", message: `Unauthorized: Invalid Firebase token (${err?.message || "verification failed"}).` },
+      { status: "error", message: "Unauthorized: Invalid Firebase token." },
       401
     )
   }
