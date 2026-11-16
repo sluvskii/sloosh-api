@@ -2,6 +2,7 @@ import { Hono } from "hono"
 import { tmdb } from "../services/tmdb"
 import { resolveAlloha, resolveTmdbInfoByKp } from "../services/alloha"
 import { listCache, detailsCache, getCached, setCached } from "../services/cache"
+import { clearSearchCaches } from "../search/cache"
 import type { MediaDetailsDto, MediaResponse } from "../types/models"
 import {
   applyOverridesToDetails,
@@ -27,77 +28,6 @@ function handleRouteError(c: any, err: any, defaultMessage: string) {
   }
   return c.json({ status: "error", message: err?.message || defaultMessage }, 500)
 }
-
-// GET /api/v1/search & /api/v1/discover
-const handleSearchOrDiscover = async (c: any) => {
-  const query = c.req.query("query") || c.req.query("q") || ""
-  const page = parsePage(c)
-  const genres = c.req.query("genres")
-  const countries = c.req.query("countries")
-  const type = c.req.query("type")
-  const order = c.req.query("order")
-  const ratingFrom = c.req.query("ratingFrom") ? parseFloat(c.req.query("ratingFrom")) : undefined
-  const ratingTo = c.req.query("ratingTo") ? parseFloat(c.req.query("ratingTo")) : undefined
-  const yearFrom = c.req.query("yearFrom") ? parseInt(c.req.query("yearFrom"), 10) : undefined
-  const yearTo = c.req.query("yearTo") ? parseInt(c.req.query("yearTo"), 10) : undefined
-
-  // 1. Text search if query is provided
-  if (query.trim()) {
-    const cacheKey = `search:${query.toLowerCase().trim()}:${page}`
-    const cached = getCached<MediaResponse>(listCache, cacheKey)
-    if (cached) {
-      await fetchRemoteOverridesIfNeeded()
-      applyOverridesToMediaResponse(cached)
-      return c.json({ status: "success", data: cached })
-    }
-
-    try {
-      const results = await tmdb.search(query, page)
-      setCached(listCache, cacheKey, results)
-      await fetchRemoteOverridesIfNeeded()
-      applyOverridesToMediaResponse(results)
-      return c.json({ status: "success", data: results })
-    } catch (err: any) {
-      return c.json({ status: "error", message: err.message || "Search failed" }, 500)
-    }
-  }
-
-  // 2. Discover if filters are provided (e.g. genre chips, country, type, order)
-  if (genres || countries || type || order || ratingFrom || yearFrom) {
-    const cacheKey = `discover:${type || "all"}:${genres || ""}:${countries || ""}:${order || ""}:${ratingFrom ?? ""}:${yearFrom ?? ""}:${page}`
-    const cached = getCached<MediaResponse>(listCache, cacheKey)
-    if (cached) {
-      await fetchRemoteOverridesIfNeeded()
-      applyOverridesToMediaResponse(cached)
-      return c.json({ status: "success", data: cached })
-    }
-
-    try {
-      const results = await tmdb.discover({
-        genres,
-        countries,
-        type,
-        order,
-        ratingFrom,
-        ratingTo,
-        yearFrom,
-        yearTo,
-        page,
-      })
-      setCached(listCache, cacheKey, results)
-      await fetchRemoteOverridesIfNeeded()
-      applyOverridesToMediaResponse(results)
-      return c.json({ status: "success", data: results })
-    } catch (err: any) {
-      return c.json({ status: "error", message: err.message || "Discover failed" }, 500)
-    }
-  }
-
-  return c.json({ status: "success", data: { results: [], items: [], page: 1, total_pages: 1, total_results: 0 } })
-}
-
-mediaRouter.get("/search", handleSearchOrDiscover)
-mediaRouter.get("/discover", handleSearchOrDiscover)
 
 // GET /api/v1/popular, /api/v1/movies/popular, /api/v1/tv/popular
 const handlePopular = (defaultType: "movie" | "tv" = "movie") => async (c: any) => {
@@ -712,6 +642,7 @@ const handleSaveOverride = async (c: any) => {
       detailsCache.delete(`images:tv:${key}`)
     }
     listCache.clear()
+    clearSearchCaches()
 
     c.header("Cache-Control", "no-cache, no-store, must-revalidate")
     return c.json({ status: "success", data: item })
@@ -742,6 +673,7 @@ const handleDeleteOverride = async (c: any) => {
     detailsCache.delete(`images:v3:tv:${key}`)
   }
   listCache.clear()
+  clearSearchCaches()
 
   c.header("Cache-Control", "no-cache, no-store, must-revalidate")
   return c.json({ status: "success", data: { deleted } })

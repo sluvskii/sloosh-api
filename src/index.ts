@@ -3,6 +3,7 @@ import { cors } from "hono/cors"
 import { logger } from "hono/logger"
 import { config } from "./config"
 import { mediaRouter } from "./routes/media"
+import { searchRouter } from "./routes/search"
 import { categoriesRouter } from "./routes/categories"
 import { tmdb } from "./services/tmdb"
 import { resolveTmdbIdByKp } from "./services/alloha"
@@ -40,6 +41,7 @@ app.get("/", (c) => c.json({
     "/api/v1/trending",
     "/api/v1/cartoons",
     "/api/v1/search?query=...",
+    "/api/v1/search/suggestions?query=...",
     "/api/v1/movie/:id",
     "/api/v1/tv/:id",
     "/api/v1/categories",
@@ -85,6 +87,10 @@ app.use("/api/*", async (c, next) => {
 })
 
 // Mount Routers
+// Search/discover live in a dedicated router that is mounted first: it owns the
+// unified contract for both v1 and v2 and must win over the legacy media routes.
+app.route("/api/v1", searchRouter)
+app.route("/api/v2", searchRouter)
 app.route("/api/v1", mediaRouter)
 app.route("/api/v2", mediaRouter)
 app.route("/api/v1", categoriesRouter)

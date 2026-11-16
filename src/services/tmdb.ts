@@ -20,20 +20,6 @@ import type {
 } from "../types/models"
 import { applyOverridesToMedia, applyOverridesToDetails } from "./overrides"
 
-export interface DiscoverOptions {
-  query?: string
-  genres?: string
-  countries?: string
-  type?: string
-  order?: string
-  ratingFrom?: number
-  ratingTo?: number
-  year?: number
-  yearFrom?: number
-  yearTo?: number
-  page?: number
-}
-
 export function formatImageUrl(path: string | null | undefined, size: "w500" | "original" = "original"): string | undefined {
   if (!path) return undefined
   if (path.startsWith("http")) return path
@@ -86,11 +72,20 @@ export class TmdbHttpError extends Error {
   }
 }
 
-async function tmdbFetch<T>(endpoint: string, params: Record<string, string> = {}): Promise<T> {
+export interface TmdbFetchOptions {
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+export async function tmdbFetch<T>(
+  endpoint: string,
+  params: Record<string, string> = {},
+  options: TmdbFetchOptions = {},
+): Promise<T> {
   const url = buildUrl(endpoint, params)
   const res = await fetch(url, {
     headers: buildHeaders(),
-    signal: AbortSignal.timeout(8000),
+    signal: options.signal ?? AbortSignal.timeout(options.timeoutMs ?? 8000),
   })
   if (!res.ok) {
     throw new TmdbHttpError(res.status, `TMDB error ${res.status}: ${res.statusText} at ${endpoint}`)
@@ -103,15 +98,24 @@ const tmdbSubrequestCache = new LRUCache<string, any>({
   ttl: 1000 * 60 * 60 * 12, // 12 hours
 })
 
-export async function tmdbFetchCached<T>(endpoint: string, params: Record<string, string> = {}, ttlMs: number = 1000 * 60 * 60 * 12): Promise<T> {
+export async function tmdbFetchCached<T>(
+  endpoint: string,
+  params: Record<string, string> = {},
+  ttlMs: number = 1000 * 60 * 60 * 12,
+  options: TmdbFetchOptions = {},
+): Promise<T> {
   const cacheKey = `${endpoint}:${JSON.stringify(params)}`
   const cached = tmdbSubrequestCache.get(cacheKey)
   if (cached !== undefined) {
     return cached as T
   }
-  const result = await tmdbFetch<T>(endpoint, params)
+  const result = await tmdbFetch<T>(endpoint, params, options)
   tmdbSubrequestCache.set(cacheKey, result, { ttl: ttlMs })
   return result
+}
+
+export function clearTmdbSubrequestCache(): void {
+  tmdbSubrequestCache.clear()
 }
 
 export const TMDB_GENRES: Record<number, string> = {
@@ -300,6 +304,9 @@ export function mapRawMovie(m: any): MediaDto {
     backdrop_path: m.backdrop_path,
     genres,
     countries,
+    voteCount: typeof m.vote_count === "number" ? m.vote_count : undefined,
+    popularity: typeof m.popularity === "number" ? m.popularity : undefined,
+    originalLanguage: m.original_language || undefined,
     externalIds: {
       tmdb: m.id,
     },
@@ -349,6 +356,9 @@ export function mapRawTv(t: any): MediaDto {
     backdrop_path: t.backdrop_path,
     genres,
     countries,
+    voteCount: typeof t.vote_count === "number" ? t.vote_count : undefined,
+    popularity: typeof t.popularity === "number" ? t.popularity : undefined,
+    originalLanguage: t.original_language || undefined,
     externalIds: {
       tmdb: t.id,
     },
@@ -657,184 +667,6 @@ export class TMDBService {
       "vote_count.gte": "5",
     })
     const results = (data.results || []).map(mapRawTv).filter((item: MediaDto) => item.poster && item.title.trim().length > 0)
-
-    return {
-      results,
-      items: results,
-      page: data.page || page,
-      total_pages: data.total_pages || 1,
-      pages: data.total_pages || 1,
-      total_results: data.total_results || results.length,
-      total: data.total_results || results.length,
-    }
-  }
-
-  async search(query: string, page = 1): Promise<MediaResponse> {
-    const data = await tmdbFetch<any>("/search/multi", {
-      query,
-      page: String(page),
-      include_adult: "false",
-    })
-
-    const rawItems: any[] = []
-    const seenKeys = new Set<string>()
-
-    for (const item of (data.results || [])) {
-      if (item.media_type === "movie" || item.media_type === "tv") {
-        const key = `${item.media_type}_${item.id}`
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key)
-          rawItems.push(item)
-        }
-      } else if (item.media_type === "person" && Array.isArray(item.known_for)) {
-        for (const kf of item.known_for) {
-          if (kf.media_type === "movie" || kf.media_type === "tv") {
-            const key = `${kf.media_type}_${kf.id}`
-            if (!seenKeys.has(key)) {
-              seenKeys.add(key)
-              rawItems.push(kf)
-            }
-          }
-        }
-      }
-    }
-
-    const results: MediaDto[] = rawItems
-      .map((item: any) => item.media_type === "tv" ? mapRawTv(item) : mapRawMovie(item))
-      .filter((item: MediaDto) => (item.poster || item.backdrop || item.releaseDate || item.year) && item.title.trim().length > 0)
-
-    return {
-      results,
-      items: results,
-      page: data.page || page,
-      total_pages: data.total_pages || 1,
-      pages: data.total_pages || 1,
-      total_results: data.total_results || results.length,
-      total: data.total_results || results.length,
-    }
-  }
-
-  async discover(options: DiscoverOptions = {}): Promise<MediaResponse> {
-    const page = Math.min(Math.max(1, options.page || 1), 500)
-    const rawType = (options.type || "").toLowerCase().trim()
-    const isCartoon = rawType === "cartoon"
-    const isTv = rawType === "tv" || rawType === "tv_series"
-    const isAnime = rawType === "anime" || (options.genres || "").toLowerCase().includes("аниме") || (options.genres || "").toLowerCase().includes("anime")
-
-    const endpoint = isTv ? "/discover/tv" : "/discover/movie"
-    const params: Record<string, string> = {
-      page: String(page),
-      include_adult: "false",
-    }
-
-    // Genres
-    let genreIds = resolveGenreIds(options.genres || "", isTv)
-    if (isCartoon || isAnime) {
-      genreIds = genreIds ? `${genreIds},16` : "16"
-    }
-    if (genreIds) {
-      params.with_genres = genreIds
-    }
-
-    if (isAnime) {
-      params.with_original_language = "ja"
-    }
-
-    // Origin Country
-    if (options.countries) {
-      const countryCode = resolveCountryCode(options.countries)
-      if (countryCode) {
-        params.with_origin_country = countryCode
-      }
-    }
-
-    // Sorting Order
-    const order = (options.order || "").trim()
-    const todayISO = new Date().toISOString().split("T")[0]
-
-    if (order === "RATING" || order === "vote_average.desc") {
-      params.sort_by = "vote_average.desc"
-      params["vote_count.gte"] = isAnime ? "30" : "50"
-    } else if (order === "YEAR" || order === "release_date.desc") {
-      params.sort_by = isTv ? "first_air_date.desc" : "primary_release_date.desc"
-      if (!options.yearTo && !options.year) {
-        if (isTv) {
-          params["first_air_date.lte"] = todayISO
-        } else {
-          params["primary_release_date.lte"] = todayISO
-        }
-      }
-      if (!params["vote_count.gte"]) {
-        params["vote_count.gte"] = "5"
-      }
-    } else if (order === "NUM_VOTE" || order === "vote_count.desc") {
-      params.sort_by = "vote_count.desc"
-    } else {
-      params.sort_by = "popularity.desc"
-      params["vote_count.gte"] = isAnime ? "15" : "10"
-    }
-
-    // Years
-    if (options.year) {
-      if (isTv) {
-        params.first_air_date_year = String(options.year)
-      } else {
-        params.primary_release_year = String(options.year)
-      }
-    }
-    if (options.yearFrom) {
-      if (isTv) {
-        params["first_air_date.gte"] = `${options.yearFrom}-01-01`
-      } else {
-        params["primary_release_date.gte"] = `${options.yearFrom}-01-01`
-      }
-    }
-    if (options.yearTo) {
-      if (isTv) {
-        params["first_air_date.lte"] = `${options.yearTo}-12-31`
-      } else {
-        params["primary_release_date.lte"] = `${options.yearTo}-12-31`
-      }
-    }
-
-    // Rating thresholds
-    if (options.ratingFrom !== undefined && options.ratingFrom > 0) {
-      params["vote_average.gte"] = String(options.ratingFrom)
-    }
-    if (options.ratingTo !== undefined && options.ratingTo < 10) {
-      params["vote_average.lte"] = String(options.ratingTo)
-    }
-
-    if (isAnime && (!rawType || rawType === "anime" || rawType === "all")) {
-      const [tvData, movieData] = await Promise.all([
-        tmdbFetch<any>("/discover/tv", params),
-        tmdbFetch<any>("/discover/movie", params),
-      ])
-      const tvResults = (tvData.results || []).map(mapRawTv)
-      const movieResults = (movieData.results || []).map(mapRawMovie)
-      const interleaved: MediaDto[] = []
-      let t = 0, m = 0
-      while (t < tvResults.length || m < movieResults.length) {
-        if (t < tvResults.length) interleaved.push(tvResults[t++])
-        if (t < tvResults.length) interleaved.push(tvResults[t++])
-        if (m < movieResults.length) interleaved.push(movieResults[m++])
-      }
-      const valid = interleaved.filter((item: MediaDto) => item.poster && item.title.trim().length > 0)
-      return {
-        results: valid,
-        items: valid,
-        page,
-        total_pages: Math.max(tvData.total_pages || 1, movieData.total_pages || 1),
-        pages: Math.max(tvData.total_pages || 1, movieData.total_pages || 1),
-        total_results: (tvData.total_results || 0) + (movieData.total_results || 0),
-        total: (tvData.total_results || 0) + (movieData.total_results || 0),
-      }
-    }
-
-    const data = await tmdbFetch<any>(endpoint, params)
-    const results: MediaDto[] = (data.results || [])
-      .map((item: any) => isTv ? mapRawTv(item) : mapRawMovie(item))
-      .filter((item: MediaDto) => item.poster && item.title.trim().length > 0)
 
     return {
       results,
