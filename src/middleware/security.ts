@@ -2,11 +2,15 @@ import type { Context, Next } from "hono"
 import { createRemoteJWKSet, jwtVerify } from "jose"
 import { config } from "../config"
 
-// Google Public JWKS for Firebase ID Tokens
-const GOOGLE_JWKS_URL = new URL(
-  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
+// Google Public JWKS for Firebase ID Tokens.
+// FIREBASE_JWKS_URL exists only so a preview/testing environment can point at its own
+// identity provider. Verification itself never changes: the signature, issuer and
+// audience are always checked, and production keeps the Google JWKS default.
+const JWKS_URL = new URL(
+  process.env.FIREBASE_JWKS_URL ||
+    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
 )
-const googleJwks = createRemoteJWKSet(GOOGLE_JWKS_URL, {
+const googleJwks = createRemoteJWKSet(JWKS_URL, {
   cacheMaxAge: 6 * 60 * 60 * 1000, // 6 hours
 })
 

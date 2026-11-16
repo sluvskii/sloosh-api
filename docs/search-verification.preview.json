@@ -1,0 +1,212 @@
+{
+  "generatedAt": "2026-11-16T04:31:44.667Z",
+  "startedAt": "2026-11-16T04:31:44.487Z",
+  "baseUrl": "http://127.0.0.1:3000",
+  "tokenSource": "preview:/preview/token",
+  "summary": {
+    "total": 20,
+    "passed": 20,
+    "failed": 0
+  },
+  "results": [
+    {
+      "name": "title search keeps the legacy envelope",
+      "ok": true,
+      "details": {
+        "results": 3,
+        "contract": "2026-11-16"
+      },
+      "elapsedMs": 28
+    },
+    {
+      "name": "movie and TV sharing a numeric id stay distinct",
+      "ok": true,
+      "details": {
+        "ids": [
+          "movie_12",
+          "tv_12",
+          "movie_13"
+        ]
+      },
+      "elapsedMs": 6
+    },
+    {
+      "name": "structural filters apply to a title query",
+      "ok": true,
+      "details": {
+        "items": 1
+      },
+      "elapsedMs": 5
+    },
+    {
+      "name": "year range applies to a title query",
+      "ok": true,
+      "details": {
+        "ids": [
+          "movie_13"
+        ]
+      },
+      "elapsedMs": 5
+    },
+    {
+      "name": "rating range applies to a title query and reports the reason",
+      "ok": true,
+      "details": {
+        "filteredOut": {
+          "rating": 2
+        }
+      },
+      "elapsedMs": 4
+    },
+    {
+      "name": "upper-only rating bound triggers discovery",
+      "ok": true,
+      "details": {
+        "source": "discover",
+        "results": 19
+      },
+      "elapsedMs": 6
+    },
+    {
+      "name": "upper-only year bound triggers discovery",
+      "ok": true,
+      "details": {
+        "results": 4
+      },
+      "elapsedMs": 4
+    },
+    {
+      "name": "an all-types catalog queries both branches",
+      "ok": true,
+      "details": {
+        "branches": [
+          "movie",
+          "tv"
+        ]
+      },
+      "elapsedMs": 9
+    },
+    {
+      "name": "mixed anime search is globally ordered by rating",
+      "ok": true,
+      "details": {
+        "sortScope": "global_prefix",
+        "top": [
+          "tv_2023",
+          "movie_42",
+          "movie_1013",
+          "movie_1033"
+        ]
+      },
+      "elapsedMs": 6
+    },
+    {
+      "name": "fresh, low-vote, posterless releases survive the newest order",
+      "ok": true,
+      "details": {
+        "ids": [
+          "movie_60",
+          "movie_19",
+          "movie_1034",
+          "movie_21"
+        ]
+      },
+      "elapsedMs": 4
+    },
+    {
+      "name": "announcements are reachable without a poster",
+      "ok": true,
+      "details": {
+        "title": "Анонс без даты"
+      },
+      "elapsedMs": 4
+    },
+    {
+      "name": "different filters never share one cached answer",
+      "ok": true,
+      "details": {
+        "first": 16,
+        "second": 20
+      },
+      "elapsedMs": 8
+    },
+    {
+      "name": "empty answers are cached briefly, not for an hour",
+      "ok": true,
+      "details": {
+        "ttlSeconds": 45
+      },
+      "elapsedMs": 7
+    },
+    {
+      "name": "a typo correction is disclosed and only used for empty results",
+      "ok": true,
+      "details": {
+        "correction": "матрицаа → матрица",
+        "kind": "typo"
+      },
+      "elapsedMs": 10
+    },
+    {
+      "name": "suggestions are server-side and ranked",
+      "ok": true,
+      "details": {
+        "titles": [
+          "Матрица",
+          "Матрица: Воскрешение",
+          "Матрица: сериал"
+        ]
+      },
+      "elapsedMs": 6
+    },
+    {
+      "name": "invalid filters return a machine-readable 400",
+      "ok": true,
+      "details": {
+        "codes": [
+          "unknown_type",
+          "invalid_parameter"
+        ]
+      },
+      "elapsedMs": 3
+    },
+    {
+      "name": "an upstream failure is not reported as an empty catalog",
+      "ok": true,
+      "details": {
+        "status": 502,
+        "code": "upstream_error"
+      },
+      "elapsedMs": 4
+    },
+    {
+      "name": "pagination across a mixed scope has no overlaps",
+      "ok": true,
+      "details": {
+        "page1": 20,
+        "page2": 20
+      },
+      "elapsedMs": 6
+    },
+    {
+      "name": "v1 and v2 return the same contract",
+      "ok": true,
+      "details": {
+        "ids": [
+          "movie_12",
+          "movie_13"
+        ]
+      },
+      "elapsedMs": 4
+    },
+    {
+      "name": "authentication is still required",
+      "ok": true,
+      "details": {
+        "anonymous": 401,
+        "admin": 403
+      },
+      "elapsedMs": 5
+    }
+  ]
+}

@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>sloosh search — preview</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0d12;
+        --panel: #141824;
+        --panel-2: #1b2030;
+        --text: #e8ecf6;
+        --muted: #8d97ad;
+        --accent: #6ea8fe;
+        --ok: #46d39a;
+        --warn: #f0b34a;
+        --bad: #ff6b6b;
+        --border: #262c3d;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: radial-gradient(1200px 600px at 10% -10%, #1a2036 0%, var(--bg) 55%);
+        color: var(--text);
+        padding: 24px;
+      }
+      h1 { font-size: 20px; margin: 0 0 4px; }
+      h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
+      .sub { color: var(--muted); margin: 0 0 20px; }
+      .layout { display: grid; grid-template-columns: minmax(300px, 380px) 1fr; gap: 20px; align-items: start; }
+      @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+      .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+      .panel + .panel { margin-top: 16px; }
+      label { display: block; color: var(--muted); font-size: 12px; margin: 10px 0 4px; }
+      input, select, button { font: inherit; }
+      input, select {
+        width: 100%; padding: 9px 10px; border-radius: 9px; border: 1px solid var(--border);
+        background: var(--panel-2); color: var(--text);
+      }
+      .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+      button {
+        margin-top: 12px; padding: 10px 14px; border-radius: 10px; border: 0;
+        background: linear-gradient(180deg, #4d8bf5, #3467c9); color: white; cursor: pointer; font-weight: 600;
+      }
+      button.secondary { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); font-weight: 500; }
+      button:hover { filter: brightness(1.08); }
+      .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+      .chip {
+        font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border);
+        background: var(--panel-2); color: var(--muted); cursor: pointer;
+      }
+      .chip:hover { color: var(--text); border-color: var(--accent); }
+      .meta { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; font-size: 12px; margin-top: 10px; }
+      .meta div { color: var(--muted); }
+      .meta b { color: var(--text); font-weight: 600; }
+      .pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+      .pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); }
+      .pill.ok { color: var(--ok); border-color: #24543f; background: #10241c; }
+      .pill.warn { color: var(--warn); border-color: #4a3a1b; background: #241d10; }
+      .pill.bad { color: var(--bad); border-color: #4c2323; background: #241111; }
+      .results { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+      .card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+      .poster { aspect-ratio: 2/3; background: #0e1220; display: grid; place-items: center; color: var(--muted); font-size: 11px; text-align: center; }
+      .poster img { width: 100%; height: 100%; object-fit: cover; }
+      .card-body { padding: 8px; }
+      .card-title { font-size: 12px; font-weight: 600; margin: 0 0 2px; }
+      .card-sub { font-size: 11px; color: var(--muted); }
+      .tag { display: inline-block; font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #24304a; color: #a9b8d8; margin-right: 4px; }
+      pre { background: #0b0f19; border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: auto; max-height: 320px; font-size: 11px; }
+      .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+      .status { font-size: 12px; color: var(--muted); margin-top: 8px; }
+      .tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+      .tab { padding: 6px 10px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border); font-size: 12px; cursor: pointer; color: var(--muted); }
+      .tab.active { color: var(--text); border-color: var(--accent); }
+      a { color: var(--accent); }
+    </style>
+  </head>
+  <body>
+    <h1>sloosh search — preview</h1>
+    <p class="sub">
+      Real routers, real Firebase JWT verification (local test identity provider), deterministic mock catalog.
+      No production credentials and no production data are used. Results are cached per normalized query.
+    </p>
+
+    <div class="layout">
+      <div>
+        <div class="panel">
+          <h2>Catalog</h2>
+          <label for="q">Title query (optional)</label>
+          <input id="q" value="матрица" autocomplete="off" />
+          <div class="chips" id="queryChips"></div>
+
+          <div class="row">
+            <div>
+              <label for="type">Type</label>
+              <select id="type">
+                <option value="">ALL</option>
+                <option value="FILM">FILM</option>
+                <option value="TV_SERIES">TV_SERIES</option>
+                <option value="CARTOON">CARTOON</option>
+                <option value="ANIME">ANIME</option>
+              </select>
+            </div>
+            <div>
+              <label for="order">Order</label>
+              <select id="order">
+                <option value="RELEVANCE">RELEVANCE</option>
+                <option value="POPULARITY">POPULARITY</option>
+                <option value="YEAR">YEAR</option>
+                <option value="RATING">RATING</option>
+                <option value="NUM_VOTE">NUM_VOTE</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="row">
+            <div>
+              <label for="yearFrom">Year from</label>
+              <input id="yearFrom" type="number" placeholder="1880" />
+            </div>
+            <div>
+              <label for="yearTo">Year to</label>
+              <input id="yearTo" type="number" placeholder="2026" />
+            </div>
+          </div>
+
+          <div class="row">
+            <div>
+              <label for="ratingFrom">Rating from</label>
+              <input id="ratingFrom" type="number" step="0.1" min="0" max="10" />
+            </div>
+            <div>
+              <label for="ratingTo">Rating to</label>
+              <input id="ratingTo" type="number" step="0.1" min="0" max="10" />
+            </div>
+          </div>
+
+          <div class="row">
+            <div>
+              <label for="genres">Genres (AND)</label>
+              <input id="genres" placeholder="фантастика" />
+            </div>
+            <div>
+              <label for="countries">Countries (ANY)</label>
+              <input id="countries" placeholder="США" />
+            </div>
+          </div>
+
+          <div class="row">
+            <div>
+              <label for="studio">Studio</label>
+              <select id="studio">
+                <option value="">—</option>
+                <option value="marvel">Marvel (company)</option>
+                <option value="netflix">Netflix (network)</option>
+                <option value="pixar">Pixar</option>
+              </select>
+            </div>
+            <div>
+              <label for="release">Release state</label>
+              <select id="release">
+                <option value="all">all</option>
+                <option value="released">released</option>
+                <option value="upcoming">upcoming</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="row">
+            <div>
+              <label for="minVotes">Min votes</label>
+              <input id="minVotes" type="number" min="0" placeholder="0" />
+            </div>
+            <div>
+              <label for="page">Page</label>
+              <input id="page" type="number" min="1" max="500" value="1" />
+            </div>
+          </div>
+
+          <button id="run">Run search</button>
+          <button id="next" class="secondary">Next page</button>
+          <button id="suggest" class="secondary">Suggestions</button>
+          <div class="status" id="status">idle</div>
+        </div>
+
+        <div class="panel">
+          <h2>Scenario chips</h2>
+          <div class="chips" id="scenarios"></div>
+          <p class="hint">
+            Every chip is a request that used to return a wrong answer: ignored filters on a title query,
+            upper-only bounds that never reached discovery, mixed anime without a global order, hidden
+            quality gates, and a one-hour negative cache.
+          </p>
+        </div>
+      </div>
+
+      <div>
+        <div class="panel">
+          <h2>Response</h2>
+          <div class="pills" id="pills"></div>
+          <div class="meta" id="meta"></div>
+          <div class="results" id="results" style="margin-top: 14px"></div>
+          <p class="hint" id="correctionHint"></p>
+        </div>
+
+        <div class="panel">
+          <h2>Raw payload</h2>
+          <pre id="raw">—</pre>
+        </div>
+
+        <div class="panel">
+          <h2>Cache & upstream</h2>
+          <pre id="stats">—</pre>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const $ = (id) => document.getElementById(id)
+      let token = null
+      let lastCursor = null
+
+      async function auth() {
+        if (token) return token
+        const response = await fetch("/preview/token?uid=preview-user")
+        const data = await response.json()
+        token = data.token
+        return token
+      }
+
+      const scenarios = [
+        { label: "Title + filters (was ignored)", values: { q: "матрица", type: "TV_SERIES" } },
+        { label: "Upper-only year (never discovered)", values: { q: "", type: "FILM", yearTo: "1990", order: "YEAR" } },
+        { label: "Upper-only rating", values: { q: "", type: "FILM", ratingTo: "5", order: "NUM_VOTE" } },
+        { label: "All types (only movies before)", values: { q: "", type: "", order: "NUM_VOTE", page: "1" } },
+        { label: "Anime mixed, RATING (was TV/TV/movie)", values: { q: "", type: "ANIME", order: "RATING" } },
+        { label: "Fresh 2026+ posterless", values: { q: "", type: "FILM", order: "YEAR", yearFrom: "2024" } },
+        { label: "Announcements, upcoming", values: { q: "", type: "", release: "upcoming" } },
+        { label: "Typo correction", values: { q: "vfnhbwf", type: "", order: "RELEVANCE" } },
+        { label: "Posterless title hit", values: { q: "новинка 2026", type: "", order: "RELEVANCE" } },
+        { label: "Country filter needs enrichment", values: { q: "интерстеллар", type: "FILM", countries: "США" } },
+        { label: "Studio network scope", values: { q: "", type: "", studio: "netflix", order: "POPULARITY" } },
+        { label: "Invalid type → 400", values: { q: "", type: "PODCAST" } }
+      ]
+
+      const queryChips = ["матрица", "дюна", "интерстеллар", "новинка 2026", "анонс без даты", "мат"]
+      $("queryChips").innerHTML = queryChips.map((value) => `<span class="chip" data-query="${value}">${value}</span>`).join("")
+      $("scenarios").innerHTML = scenarios.map((scenario, index) => `<span class="chip" data-scenario="${index}">${scenario.label}</span>`).join("")
+
+      document.addEventListener("click", (event) => {
+        const queryChip = event.target.closest("[data-query]")
+        if (queryChip) {
+          $("q").value = queryChip.dataset.query
+          run()
+          return
+        }
+        const scenarioChip = event.target.closest("[data-scenario]")
+        if (scenarioChip) applyScenario(Number(scenarioChip.dataset.scenario))
+      })
+
+      function applyScenario(index) {
+        const scenario = scenarios[index]
+        $("q").value = scenario.values.q ?? ""
+        $("type").value = scenario.values.type ?? ""
+        $("order").value = scenario.values.order ?? "RELEVANCE"
+        $("yearFrom").value = scenario.values.yearFrom ?? ""
+        $("yearTo").value = scenario.values.yearTo ?? ""
+        $("ratingFrom").value = scenario.values.ratingFrom ?? ""
+        $("ratingTo").value = scenario.values.ratingTo ?? ""
+        $("genres").value = scenario.values.genres ?? ""
+        $("countries").value = scenario.values.countries ?? ""
+        $("studio").value = scenario.values.studio ?? ""
+        $("release").value = scenario.values.release ?? "all"
+        $("minVotes").value = scenario.values.minVotes ?? ""
+        $("page").value = scenario.values.page ?? "1"
+        run()
+      }
+
+      function buildParams() {
+        const params = new URLSearchParams()
+        const query = $("q").value.trim()
+        if (query) params.set("query", query)
+        for (const key of ["type", "order", "genres", "countries", "studio", "yearFrom", "yearTo", "ratingFrom", "ratingTo", "minVotes", "page"]) {
+          const value = $(key).value.trim()
+          if (value) params.set(key, value)
+        }
+        if ($("release").value !== "all") params.set("release", $("release").value)
+        return params
+      }
+
+      function setStatus(text) { $("status").textContent = text }
+
+      async function run(useCursor = false) {
+        const params = buildParams()
+        if (useCursor && lastCursor) params.set("cursor", lastCursor)
+        setStatus("loading…")
+        const started = performance.now()
+        const response = await fetch(`/api/v1/search?${params}`, { headers: { Authorization: `Bearer ${await auth()}` } })
+        const elapsed = Math.round(performance.now() - started)
+        const body = await response.json()
+        lastCursor = body?.data?.nextCursor ?? null
+        render(response, body, elapsed)
+        const stats = await (await fetch("/preview/stats")).json()
+        $("stats").textContent = JSON.stringify(stats, null, 2)
+      }
+
+      function render(response, body, elapsed) {
+        const data = body.data
+        $("raw").textContent = JSON.stringify(body, null, 2)
+        $("results").innerHTML = ""
+        $("meta").innerHTML = ""
+        $("pills").innerHTML = ""
+        $("correctionHint").textContent = ""
+        setStatus(`${response.status} · ${elapsed} ms · cache ${response.headers.get("X-Search-Cache") || "?"}`)
+
+        const pills = []
+        pills.push(`<span class="pill ${response.ok ? "ok" : "bad"}">HTTP ${response.status}</span>`)
+        if (body.code) pills.push(`<span class="pill bad">${body.code}</span>`)
+        if (data) {
+          pills.push(`<span class="pill">${data.meta.source}</span>`)
+          pills.push(`<span class="pill">sort: ${data.meta.sortScope}${data.meta.globalSort ? " · global" : ""}</span>`)
+          pills.push(`<span class="pill ${data.results.length ? "ok" : "warn"}">${data.results.length} items</span>`)
+          pills.push(`<span class="pill">ttl ${data.meta.ttlSeconds}s</span>`)
+          if (data.meta.cacheHit) pills.push(`<span class="pill ok">cache hit</span>`)
+          if (data.query.corrected) pills.push(`<span class="pill warn">corrected → ${data.query.resolved}</span>`)
+          for (const [key, value] of Object.entries(data.meta.filteredOut || {})) {
+            pills.push(`<span class="pill warn">${key}: ${value}</span>`)
+          }
+        }
+        $("pills").innerHTML = pills.join("")
+
+        if (!data) {
+          $("raw").textContent = JSON.stringify(body, null, 2)
+          return
+        }
+
+        const meta = {
+          page: `${data.page} / ${data.total_pages}`,
+          total: data.total_results,
+          query: data.query.resolved || "—",
+          branches: (data.meta.branches || []).join(", "),
+          order: data.meta.order,
+          duplicates: data.meta.duplicatesRemoved,
+          enriched: data.meta.enriched,
+          unknown: data.meta.insufficientMetadata,
+          upstream: data.meta.upstreamTotalResults ?? "—"
+        }
+        $("meta").innerHTML = Object.entries(meta)
+          .map(([key, value]) => `<div>${key}: <b>${value}</b></div>`)
+          .join("")
+
+        if (data.query.correction) {
+          $("correctionHint").textContent = `${data.query.correction.reason} (${data.query.correction.from} → ${data.query.correction.to})`
+        }
+
+        $("results").innerHTML = data.results.map((item) => {
+          const poster = item.poster
+            ? `<img src="${item.poster}" alt="" onerror="this.parentNode.textContent='no artwork'" />`
+            : "no artwork"
+          const genres = (item.genres || []).slice(0, 2).map((genre) => genre.name).join(" · ")
+          return `
+            <div class="card">
+              <div class="poster">${poster}</div>
+              <div class="card-body">
+                <p class="card-title">${escapeHtml(item.title || item.name || "—")}</p>
+                <p class="card-sub">
+                  <span class="tag">${item.type}</span>${item.year || "—"} · ★ ${item.rating ?? 0}
+                  ${item.voteCount !== undefined ? ` · ${item.voteCount} votes` : ""}
+                </p>
+                <p class="card-sub">${escapeHtml(genres || "—")}</p>
+                ${item.metadata ? `<p class="card-sub">metadata: ${item.metadata}</p>` : ""}
+              </div>
+            </div>`
+        }).join("")
+      }
+
+      function escapeHtml(value) {
+        return String(value).replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[character]))
+      }
+
+      async function suggest() {
+        const query = $("q").value.trim()
+        setStatus("suggestions…")
+        const response = await fetch(`/api/v1/search/suggestions?query=${encodeURIComponent(query)}&limit=8`, {
+          headers: { Authorization: `Bearer ${await auth()}` }
+        })
+        const body = await response.json()
+        $("raw").textContent = JSON.stringify(body, null, 2)
+        $("results").innerHTML = ""
+        $("pills").innerHTML = `<span class="pill ok">suggestions</span>`
+        $("meta").innerHTML = ""
+        $("correctionHint").textContent = (body.data?.query?.corrections || []).map((entry) => `${entry.kind}: ${entry.query}`).join(" · ")
+        $("results").innerHTML = (body.data?.suggestions || []).map((entry) => `
+          <div class="card"><div class="card-body">
+            <p class="card-title">${escapeHtml(entry.title)}</p>
+            <p class="card-sub"><span class="tag">${entry.type}</span>${entry.year || "—"} · matched: ${entry.matchedBy}</p>
+          </div></div>`).join("")
+        setStatus(`${response.status} · cache ${response.headers.get("X-Search-Cache") || "?"}`)
+      }
+
+      $("run").addEventListener("click", () => { lastCursor = null; run() })
+      $("next").addEventListener("click", () => run(true))
+      $("suggest").addEventListener("click", suggest)
+      $("q").addEventListener("keydown", (event) => { if (event.key === "Enter") { lastCursor = null; run() } })
+
+      run()
+    </script>
+  </body>
+</html>

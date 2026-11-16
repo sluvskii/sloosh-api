@@ -83,6 +83,14 @@ export interface MediaDto {
   logo?: string | null
   genres?: Array<{ id: string | number; name: string }>
   countries?: string[]
+  /** Upstream vote count; used by catalog sorting/filtering and exposed for clients. */
+  voteCount?: number
+  /** Upstream popularity; only meaningful inside a single upstream response. */
+  popularity?: number
+  /** Original language code (`ja` marks anime), when the upstream card carries it. */
+  originalLanguage?: string
+  /** Catalog metadata completeness, set by search responses (additive field). */
+  metadata?: "complete" | "partial" | "insufficient"
   externalIds?: {
     kp?: number
     tmdb?: number
