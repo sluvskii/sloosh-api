@@ -13,12 +13,11 @@ const NON_ALNUM = /[^\p{L}\p{N}]+/gu
 export const MAX_QUERY_LENGTH = 200
 export const MAX_COMPARE_LENGTH = 100
 
-/** Transport-normalized text: NFKC, no control chars, single spaces, trimmed, lowercased. */
+/** Transport-normalized text: NFC (preserves й/ё), no control chars, single spaces, trimmed, lowercased. */
 export function normalizeText(raw: string | undefined | null, maxLength = MAX_QUERY_LENGTH): string {
   if (!raw) return ""
-  const decomposed = String(raw).normalize("NFKD").replace(COMBINING_MARKS, "")
-  const compact = decomposed
-    .normalize("NFKC")
+  const compact = String(raw)
+    .normalize("NFC")
     .replace(CONTROL_CHARS, " ")
     .replace(/\s+/g, " ")
     .trim()
@@ -31,9 +30,22 @@ export function foldYo(value: string): string {
   return value.replace(/ё/g, "е").replace(/Ё/g, "Е")
 }
 
+/** Fold Latin accents while keeping Cyrillic й/Й distinct from и/И. */
+function stripNonCyrillicCombiningMarks(value: string): string {
+  return value
+    .normalize("NFC")
+    .replace(/й/g, "\u0001")
+    .replace(/Й/g, "\u0002")
+    .normalize("NFKD")
+    .replace(COMBINING_MARKS, "")
+    .replace(/\u0001/g, "й")
+    .replace(/\u0002/g, "Й")
+    .normalize("NFC")
+}
+
 /** Comparison key: folded, punctuation collapsed to single spaces. */
 export function searchKey(raw: string | undefined | null): string {
-  return foldYo(normalizeText(raw))
+  return foldYo(stripNonCyrillicCombiningMarks(normalizeText(raw)))
     .replace(NON_ALNUM, " ")
     .replace(/\s+/g, " ")
     .trim()

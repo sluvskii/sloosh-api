@@ -1,4 +1,4 @@
-import { normalizeText, searchKey, switchLayout, transliterateToCyrillic, transliterateToLatin } from "./text"
+import { normalizeText, searchKey, switchLayout, transliterateToCyrillic } from "./text"
 import { fuzzyTitleCandidates } from "./vocabulary"
 
 /**
@@ -77,12 +77,12 @@ export function correctionCandidates(raw: string, options: { includeTypo?: boole
     }
   }
 
-  if (hasCyrillic !== hasLatin) {
+  if (hasLatin && !hasCyrillic) {
     accept(
-      hasCyrillic ? transliterateToLatin(text) : transliterateToCyrillic(text),
+      transliterateToCyrillic(text),
       "transliteration",
       "medium",
-      hasCyrillic ? "Запрос переведён в латиницу" : "Запрос переведён в кириллицу",
+      "Запрос переведён в кириллицу",
       3,
     )
   }

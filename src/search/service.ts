@@ -399,7 +399,7 @@ interface DiscoverOutcome {
 }
 
 async function runDiscover(query: NormalizedSearchQuery, context: ExecutionContext): Promise<DiscoverOutcome> {
-  const plans = query.branches.map((branch) => planDiscoverBranch(query, branch, query.page))
+  const plans = query.branches.map((branch) => planDiscoverBranch(query, branch, query.page, context.now))
   const disclosures = Array.from(new Set(plans.flatMap((plan) => plan.disclosures)))
   const filteredOut: Record<string, number> = {}
 

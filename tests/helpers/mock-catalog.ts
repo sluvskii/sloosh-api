@@ -32,9 +32,14 @@ const PAGE_SIZE = 20
 
 function searchKeyText(value: string | undefined | null): string {
   return String(value || "")
+    .normalize("NFC")
+    .replace(/й/g, "\u0001")
+    .replace(/Й/g, "\u0002")
     .normalize("NFKD")
     .replace(/\p{M}+/gu, "")
-    .normalize("NFKC")
+    .replace(/\u0001/g, "й")
+    .replace(/\u0002/g, "Й")
+    .normalize("NFC")
     .toLowerCase()
     .replace(/ё/g, "е")
     .replace(/[^\p{L}\p{N}]+/gu, " ")

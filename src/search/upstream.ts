@@ -30,8 +30,8 @@ export const MAX_UPSTREAM_PAGE = 500
 /** Deepest upstream page fetched per branch for a globally sorted merged page. */
 export const MAX_MERGE_DEPTH = 8
 
-function todayISO(): string {
-  return new Date().toISOString().slice(0, 10)
+function todayISO(now: Date = new Date()): string {
+  return now.toISOString().slice(0, 10)
 }
 
 function dateBoundary(year: number, month: number, day: number): string {
@@ -110,7 +110,7 @@ export function planTitleSearch(query: NormalizedSearchQuery, page: number): Bra
   return { branch: single || "movie", endpoint, params, disclosures }
 }
 
-export function planDiscoverBranch(query: NormalizedSearchQuery, branch: MediaBranch, page: number): BranchPlan {
+export function planDiscoverBranch(query: NormalizedSearchQuery, branch: MediaBranch, page: number, now: Date = new Date()): BranchPlan {
   const params: Record<string, string> = {
     page: String(Math.min(Math.max(1, page), MAX_UPSTREAM_PAGE)),
     include_adult: "false",
@@ -145,11 +145,11 @@ export function planDiscoverBranch(query: NormalizedSearchQuery, branch: MediaBr
   if (query.yearTo) params[dates.lte] = dateBoundary(query.yearTo, 12, 31)
 
   if (query.release === "released") {
-    params[dates.lte] = params[dates.lte] || todayISO()
+    params[dates.lte] = params[dates.lte] || todayISO(now)
     if (!params[dates.gte]) params[dates.gte] = dateBoundary(1874, 1, 1)
     disclosures.push("release_window_applied")
   } else if (query.release === "upcoming") {
-    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
     params[dates.gte] = params[dates.gte] || tomorrow
     disclosures.push("release_window_applied")
   }

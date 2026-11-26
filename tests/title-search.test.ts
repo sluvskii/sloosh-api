@@ -151,6 +151,16 @@ describe("title search: bounded corrections", () => {
     assert.ok(searchCalls.length <= 3, `expected at most 1 primary + 2 corrections, got ${searchCalls.length}`)
     assert.ok((data.meta.correctionAttempts || 0) <= 2)
   })
+
+  it("preserves Cyrillic й cleanly and never turns a Russian query into Latin transliteration", async () => {
+    const miss = await search({ query: "первый мститель" })
+    const sentQueries = catalog.calls
+      .filter((call) => call.endpoint.startsWith("/search/"))
+      .map((call) => call.params.query)
+    assert.equal(sentQueries[0], "первый мститель")
+    assert.equal(sentQueries.some((value) => value.includes("pervy")), false)
+    assert.equal(miss.query.corrected, false)
+  })
 })
 
 describe("title search: caching and freshness", () => {
