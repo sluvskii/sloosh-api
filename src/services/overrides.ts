@@ -18,7 +18,10 @@ export interface MediaArtworkOverrideDto {
 
 // Durable Firebase Realtime Database store for media artwork overrides
 const FIREBASE_OVERRIDES_URL = "https://sloosh-77434-default-rtdb.firebaseio.com/media_stats/media_artwork_overrides.json"
-const getFirebaseItemUrl = (id: string) => `https://sloosh-77434-default-rtdb.firebaseio.com/media_stats/media_artwork_overrides/${encodeURIComponent(id)}.json`
+const getFirebaseItemUrl = (id: string, authToken?: string) => {
+  const base = `https://sloosh-77434-default-rtdb.firebaseio.com/media_stats/media_artwork_overrides/${encodeURIComponent(id)}.json`
+  return authToken ? `${base}?auth=${encodeURIComponent(authToken)}` : base
+}
 
 // In-memory cache across requests on this instance
 const memoryOverrides = new Map<string, MediaArtworkOverrideDto>()
@@ -100,18 +103,21 @@ function saveOverrideToMemory(override: MediaArtworkOverrideDto): void {
   }
 }
 
-export async function saveOverride(override: MediaArtworkOverrideDto): Promise<MediaArtworkOverrideDto> {
+export async function saveOverride(override: MediaArtworkOverrideDto, authToken?: string): Promise<MediaArtworkOverrideDto> {
   saveOverrideToMemory(override)
 
   const cleanId = String(override.mediaId || override.tmdbId || override.kpId || "").trim()
   if (cleanId) {
     try {
-      await fetch(getFirebaseItemUrl(cleanId), {
+      const res = await fetch(getFirebaseItemUrl(cleanId, authToken), {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(override),
         signal: AbortSignal.timeout(4000),
       })
+      if (!res.ok) {
+        console.error("[Overrides] Firebase PUT failed:", res.status)
+      }
     } catch (err) {
       console.error("[Overrides] Error saving override to Firebase RTDB:", err)
     }
@@ -119,7 +125,7 @@ export async function saveOverride(override: MediaArtworkOverrideDto): Promise<M
   return override
 }
 
-export async function deleteOverride(id: string): Promise<boolean> {
+export async function deleteOverride(id: string, authToken?: string): Promise<boolean> {
   const clean = id.trim()
   const found = memoryOverrides.get(clean)
 
@@ -135,10 +141,13 @@ export async function deleteOverride(id: string): Promise<boolean> {
   }
 
   try {
-    await fetch(getFirebaseItemUrl(clean), {
+    const res = await fetch(getFirebaseItemUrl(clean, authToken), {
       method: "DELETE",
       signal: AbortSignal.timeout(4000),
     })
+    if (!res.ok) {
+      console.error("[Overrides] Firebase DELETE failed:", res.status)
+    }
   } catch (err) {
     console.error("[Overrides] Error deleting override from Firebase RTDB:", err)
   }

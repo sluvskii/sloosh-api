@@ -6,8 +6,8 @@ import { mediaRouter } from "./routes/media"
 import { searchRouter } from "./routes/search"
 import { categoriesRouter } from "./routes/categories"
 import { tmdb } from "./services/tmdb"
-import { resolveTmdbIdByKp } from "./services/alloha"
-import { detailsCache, getCached } from "./services/cache"
+import { lookupAllohaCatalog, resolveTmdbIdByKp } from "./services/alloha"
+import { detailsCache, imageNotFoundCache, getCached } from "./services/cache"
 import { getOverride, fetchRemoteOverridesIfNeeded } from "./services/overrides"
 import { securityMiddleware } from "./middleware/security"
 import { rateLimitMiddleware } from "./middleware/rateLimit"
@@ -19,8 +19,8 @@ const app = new Hono()
 app.use("*", logger())
 app.use("*", cors({
   origin: "*",
-  allowMethods: ["GET", "POST", "OPTIONS"],
-  allowHeaders: ["Content-Type", "Authorization", "X-Firebase-AppCheck", "X-API-Key", "x-api-key"],
+  allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
+  allowHeaders: ["Content-Type", "Authorization"],
 }))
 
 // Security Headers
@@ -70,8 +70,8 @@ app.use("/api/*", async (c, next) => {
       const path = c.req.path
       if (path.includes("/overrides")) {
         c.header("Cache-Control", "no-cache, no-store, must-revalidate")
-      } else if (path.includes("/config/") || path.includes("/scrapers/")) {
-        // Balancer tokens and scraper payloads must never sit in a shared CDN cache
+      } else if (path.includes("/config/") || path.includes("/scrapers/") || path.includes("/streams/")) {
+        // Balancer tokens, stream lookups and scraper payloads must never sit in a shared CDN cache
         c.header("Cache-Control", "private, no-store, must-revalidate")
       } else if (path.includes("/movie/") || path.includes("/tv/") || path.includes("/media/")) {
         c.header("Cache-Control", "public, max-age=60, s-maxage=120, stale-while-revalidate=300")
@@ -96,11 +96,47 @@ app.route("/api/v2", mediaRouter)
 app.route("/api/v1", categoriesRouter)
 app.route("/api/v2", categoriesRouter)
 
-// Dynamic Stream Configuration Endpoint (balancer token pool, signed-in clients only).
-// Tokens are client-IP-scoped by the balancer and must never be cached — neither shared CDN
-// nor any intermediate — so this responds with no-store and requires a valid Firebase ID token.
+// Server-side Alloha Catalog Proxy (signed-in clients only, zero balancer tokens exposed to client).
+const allohaStreamHandler = async (c: any) => {
+  c.header("Cache-Control", "private, no-store, must-revalidate")
+  const kp = c.req.query("kp")?.trim()
+  const tmdbId = c.req.query("tmdb")?.trim()
+  const imdb = c.req.query("imdb")?.trim()
+  const name = c.req.query("name")?.trim()
+  const year = c.req.query("year")?.trim()
+  const category = c.req.query("category")?.trim()
+
+  const params: Record<string, string> = {}
+  if (kp && /^\d{1,10}$/.test(kp)) params.kp = kp
+  if (tmdbId && /^\d{1,10}$/.test(tmdbId)) params.tmdb = tmdbId
+  if (imdb && /^tt\d{4,12}$/i.test(imdb)) params.imdb = imdb
+  if (name && name.length <= 200) params.name = name
+  if (year && /^\d{4}$/.test(year)) params.year = year
+  if (category === "1" || category === "2") params.category = category
+
+  if (Object.keys(params).length === 0) {
+    return c.json({ status: "error", message: "Missing lookup parameters" }, 400)
+  }
+
+  const outcome = await lookupAllohaCatalog(params)
+  if (outcome.status === "success") {
+    return c.json({ status: "success", data: outcome.data })
+  }
+  if (outcome.status === "not_found") {
+    return c.json({ status: "error", message: "Not found" }, 404)
+  }
+  return c.json({ status: "error", message: "Upstream unavailable" }, 502)
+}
+app.get("/api/v1/streams/alloha", allohaStreamHandler)
+app.get("/api/v2/streams/alloha", allohaStreamHandler)
+
+// Legacy Stream Configuration Endpoint (kept for backward compatibility with older clients
+// until DISABLE_CLIENT_STREAM_TOKENS=true is enabled in Vercel env after client migration).
 const streamConfigHandler = (c: any) => {
   c.header("Cache-Control", "private, no-store, must-revalidate")
+  if (config.alloha.disableClientTokenDistribution) {
+    return c.json({ status: "error", message: "Stream token distribution is retired. Update the app." }, 410)
+  }
   return c.json({
     status: "success",
     data: {
@@ -110,6 +146,16 @@ const streamConfigHandler = (c: any) => {
 }
 app.get("/api/v1/config/streams", streamConfigHandler)
 app.get("/api/v2/config/streams", streamConfigHandler)
+
+const VALID_TMDB_IMAGE_SIZES = new Set([
+  "w45", "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "h632", "original",
+])
+const VALID_TMDB_IMAGE_PATH = /^\/[a-zA-Z0-9_.-]+\.(jpg|jpeg|png|webp|svg)$/i
+
+function respondImageNotFound(c: any, message: string) {
+  c.header("Cache-Control", "public, max-age=300, s-maxage=300")
+  return c.text(message, 404)
+}
 
 
 // Direct streaming proxy helper to bypass ISP blocking of image.tmdb.org
@@ -142,12 +188,14 @@ app.get("/api/v1/images/tmdb/:size/*", async (c) => {
   const size = c.req.param("size")
   const prefix = `/api/v1/images/tmdb/${size}`
   const imagePath = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : ""
-  if (!imagePath) return c.text("Bad request", 400)
+  if (!VALID_TMDB_IMAGE_SIZES.has(size) || !VALID_TMDB_IMAGE_PATH.test(imagePath) || imagePath.includes("..")) {
+    return c.text("Bad request", 400)
+  }
 
   const tmdbUrl = `https://image.tmdb.org/t/p/${size}${imagePath}`
   const streamed = await streamImageFromUrl(tmdbUrl)
   if (streamed) return streamed
-  return c.text("Image not found", 404)
+  return respondImageNotFound(c, "Image not found")
 })
 
 // Backward compatible Image Proxy
@@ -159,7 +207,10 @@ const handleLogoRequest = async (c: any) => {
   const rawId = paramId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
   const size = c.req.param("size") || "original"
   let id = parseInt(rawId, 10)
-  if (isNaN(id)) return c.text("Not found", 404)
+  if (isNaN(id) || id <= 0 || id > 100_000_000) return respondImageNotFound(c, "Not found")
+
+  const notFoundKey = `logo:${paramId}`
+  if (imageNotFoundCache.has(notFoundKey)) return respondImageNotFound(c, "Logo not found")
 
   const isSmall = size === "small" || size === "w300" || size === "w185" || size === "w154"
   const targetLogoUrl = (url: string) => {
@@ -237,7 +288,8 @@ const handleLogoRequest = async (c: any) => {
     }
   } catch {}
 
-  return c.text("Logo not found", 404)
+  imageNotFoundCache.set(notFoundKey, true)
+  return respondImageNotFound(c, "Logo not found")
 }
 
 app.get("/api/v1/images/logos/:id", handleLogoRequest)
@@ -252,7 +304,10 @@ const handleTextlessPosterRequest = async (c: any) => {
   const rawId = paramId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
   const size = c.req.param("size") || "w500"
   let id = parseInt(rawId, 10)
-  if (isNaN(id)) return c.text("Not found", 404)
+  if (isNaN(id) || id <= 0 || id > 100_000_000) return respondImageNotFound(c, "Not found")
+
+  const notFoundKey = `poster:${paramId}`
+  if (imageNotFoundCache.has(notFoundKey)) return respondImageNotFound(c, "Poster not found")
 
   const targetPosterUrl = (url: string) => {
     if (!url) return url
@@ -328,7 +383,8 @@ const handleTextlessPosterRequest = async (c: any) => {
     if (streamed) return streamed
   }
 
-  return c.text("Poster not found", 404)
+  imageNotFoundCache.set(notFoundKey, true)
+  return respondImageNotFound(c, "Poster not found")
 }
 
 app.get("/api/v1/images/posters/:id/textless", handleTextlessPosterRequest)
@@ -337,7 +393,10 @@ app.get("/api/v1/images/posters/:id/:size/textless", handleTextlessPosterRequest
 app.get("/api/v1/images/backdrops/:id/:size", async (c) => {
   const rawId = c.req.param("id").replace(/^(tmdb_|kp_)/, "")
   let id = parseInt(rawId, 10)
-  if (isNaN(id)) return c.text("Not found", 404)
+  if (isNaN(id) || id <= 0 || id > 100_000_000) return respondImageNotFound(c, "Not found")
+
+  const notFoundKey = `backdrop:${id}`
+  if (imageNotFoundCache.has(notFoundKey)) return respondImageNotFound(c, "Backdrop not found")
 
   const cached = getCached<MediaDetailsDto>(detailsCache, `movie:${id}`)
   if (cached?.backdrop) {
@@ -364,7 +423,8 @@ app.get("/api/v1/images/backdrops/:id/:size", async (c) => {
     }
   }
 
-  return c.text("Backdrop not found", 404)
+  imageNotFoundCache.set(notFoundKey, true)
+  return respondImageNotFound(c, "Backdrop not found")
 })
 
 // 404 Handler

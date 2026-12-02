@@ -166,6 +166,56 @@ export const kpToTmdbCache = new LRUCache<number, { tmdbId: number | null; isTv:
   ttl: 1000 * 60 * 60 * 24, // 24 hours
 })
 
+export const allohaCatalogCache = new LRUCache<string, { status: "success"; data: Record<string, unknown> } | { status: "not_found" }>({
+  max: 2000,
+  ttl: 1000 * 60 * 15, // 15 minutes
+})
+
+/**
+ * Proxies an Alloha catalog lookup on the server so balancer API tokens never leave the backend.
+ * Returns the raw `data` object expected by client parsers (with movie-scoped `token_movie` iframes,
+ * never exposing any secret account token).
+ */
+export async function lookupAllohaCatalog(
+  params: Record<string, string | number | undefined>
+): Promise<{ status: "success"; data: Record<string, unknown> } | { status: "not_found" } | { status: "error" }> {
+  const normalizedEntries = Object.entries(params)
+    .filter(([, val]) => val !== undefined && val !== null && String(val).trim() !== "")
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => [k, String(v).trim()] as const)
+
+  if (normalizedEntries.length === 0) {
+    return { status: "not_found" }
+  }
+
+  const cacheKey = normalizedEntries.map(([k, v]) => `${k}=${v}`).join("&")
+  const cached = allohaCatalogCache.get(cacheKey)
+  if (cached) {
+    return cached
+  }
+
+  const queryObj: Record<string, string> = {}
+  for (const [k, v] of normalizedEntries) {
+    queryObj[k] = v
+  }
+
+  const result = await queryAlloha(queryObj)
+  if (result.response?.status === "success" && result.response.data) {
+    const payload = { status: "success" as const, data: result.response.data as unknown as Record<string, unknown> }
+    allohaCatalogCache.set(cacheKey, payload)
+    return payload
+  }
+
+  // Healthy token confirmed the title is not present in Alloha
+  if (result.usedToken) {
+    const notFound = { status: "not_found" as const }
+    allohaCatalogCache.set(cacheKey, notFound, { ttl: 1000 * 60 * 5 })
+    return notFound
+  }
+
+  return { status: "error" }
+}
+
 export async function resolveAlloha(
   tmdbId: number,
   options?: ResolveAllohaOptions
@@ -242,10 +292,11 @@ export async function resolveAlloha(
     return emptyResult
   }
 
-  const activeToken = result.usedToken || config.alloha.token
   const kpId = res.data.id_kp ?? null
   const imdbId = res.data.id_imdb ?? options?.imdbId ?? null
-  const iframeUrl = res.data.iframe ?? (kpId ? `https://stream.alloha.tv/?token=${activeToken}&kp=${kpId}` : null)
+  // Never synthesize a fallback URL containing the secret account token into cached detail responses.
+  const rawIframe = res.data.iframe ?? null
+  const iframeUrl = rawIframe && (!result.usedToken || !rawIframe.includes(result.usedToken)) ? rawIframe : null
 
   const resolved = { kpId, imdbId, iframeUrl }
   allohaResolutionCache.set(cacheKey, resolved)

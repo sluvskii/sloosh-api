@@ -26,8 +26,11 @@ function cleanup(now: number) {
 }
 
 function limitForPath(path: string): { max: number; windowMs: number } {
-  if (path.includes("/config/")) return { max: 10, windowMs: 60_000 } // balancer token pool
+  if (path.includes("/config/")) return { max: 10, windowMs: 60_000 } // legacy balancer token pool
+  if (path.includes("/streams/")) return { max: 60, windowMs: 60_000 } // server-side Alloha proxy
   if (path.includes("/scrapers/")) return { max: 20, windowMs: 60_000 } // scraper payloads
+  if (path.startsWith("/api/v1/images/tmdb/")) return { max: 300, windowMs: 60_000 } // direct TMDB image proxy
+  if (path.startsWith("/api/v1/images/")) return { max: 60, windowMs: 60_000 } // dynamic logo/poster/backdrop lookup
   return { max: 120, windowMs: 60_000 } // catalog & details
 }
 
@@ -36,8 +39,10 @@ export async function rateLimitMiddleware(c: Context, next: Next): Promise<void 
   const authUser = c.get("authUser") as any
   const uid = authUser?.sub
   const ip =
+    c.req.header("cf-connecting-ip")?.trim() ||
+    c.req.header("x-vercel-forwarded-for")?.split(",")[0]?.trim() ||
+    c.req.header("x-real-ip")?.trim() ||
     c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
-    c.req.header("x-real-ip") ||
     "unknown"
   const key = `${uid ? `uid:${uid}` : `ip:${ip}`}:${c.req.path.split("/").slice(0, 5).join("/")}`
 

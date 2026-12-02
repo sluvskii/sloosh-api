@@ -1,7 +1,7 @@
 import { Hono } from "hono"
 import { tmdb } from "../services/tmdb"
 import { resolveAlloha, resolveTmdbInfoByKp } from "../services/alloha"
-import { listCache, detailsCache, getCached, setCached } from "../services/cache"
+import { listCache, detailsCache, imageNotFoundCache, getCached, setCached } from "../services/cache"
 import { clearSearchCaches } from "../search/cache"
 import type { MediaDetailsDto, MediaResponse } from "../types/models"
 import {
@@ -619,7 +619,8 @@ const handleSaveOverride = async (c: any) => {
       updatedBy: body.updatedBy || "admin",
     }
 
-    await saveOverride(item)
+    const authToken = c.get("authToken") as string | undefined
+    await saveOverride(item, authToken)
 
     // Invalidate detailsCache and listCache immediately
     const idsToInvalidate = [
@@ -642,6 +643,7 @@ const handleSaveOverride = async (c: any) => {
       detailsCache.delete(`images:tv:${key}`)
     }
     listCache.clear()
+    imageNotFoundCache.clear()
     clearSearchCaches()
 
     c.header("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -658,7 +660,8 @@ const handleDeleteOverride = async (c: any) => {
   const id = c.req.param("id")
   if (!id) return c.json({ status: "error", message: "Missing ID" }, 400)
 
-  const deleted = await deleteOverride(id)
+  const authToken = c.get("authToken") as string | undefined
+  const deleted = await deleteOverride(id, authToken)
 
   const idsToInvalidate = [
     id,

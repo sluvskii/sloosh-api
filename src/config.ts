@@ -14,6 +14,8 @@ export const config = {
   },
   alloha: {
     baseUrl: "https://api.alloha.tv",
+    // Set DISABLE_CLIENT_STREAM_TOKENS=true in Vercel env after clients migrate to /api/v1/streams/alloha
+    disableClientTokenDistribution: process.env.DISABLE_CLIENT_STREAM_TOKENS === "true",
     token: (process.env.ALLOHA_TOKEN || "").trim(),
     get backupTokens(): string[] {
       const fromComma = (process.env.ALLOHA_BACKUP_TOKENS || "")

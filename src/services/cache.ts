@@ -10,6 +10,11 @@ export const detailsCache = new LRUCache<string, any>({
   ttl: 1000 * 60 * 60 * 24, // 24 hours
 })
 
+export const imageNotFoundCache = new LRUCache<string, true>({
+  max: 5000,
+  ttl: 1000 * 60 * 10, // 10 minutes
+})
+
 export function getCached<T>(cache: LRUCache<string, any>, key: string): T | undefined {
   return cache.get(key) as T | undefined
 }
