@@ -313,9 +313,10 @@ async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number, isTv
       originalTitle,
       year,
       isTv,
+      maxDurationMs: 1800,
     })
     const timeoutPromise = new Promise<{ kpId: null; imdbId: null; iframeUrl: null }>((resolve) =>
-      setTimeout(() => resolve({ kpId: null, imdbId: null, iframeUrl: null }), 2500)
+      setTimeout(() => resolve({ kpId: null, imdbId: null, iframeUrl: null }), 2000)
     )
     allohaInfo = await Promise.race([allohaPromise, timeoutPromise])
   } catch {

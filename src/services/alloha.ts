@@ -24,6 +24,7 @@ export interface ResolveAllohaOptions {
   originalTitle?: string | null
   year?: number | null
   isTv?: boolean
+  maxDurationMs?: number
 }
 
 interface QueryResult {
@@ -60,6 +61,10 @@ export class AllohaTokenPool {
   }
 
   markFailed(token: string): void {
+    // Only put tokens on cooldown when alternatives exist to rotate to.
+    if (config.alloha.allTokens.length <= 1) {
+      return
+    }
     this.failedTokens.set(token, Date.now() + this.cooldownMs)
     console.warn(`[AllohaTokenPool] Token ...${token.slice(-6)} marked failed for 5m cooldown`)
   }
@@ -104,9 +109,13 @@ function isTokenFailure(httpStatus: number, json: any): boolean {
   return false
 }
 
-async function queryAlloha(params: Record<string, string | number | undefined>): Promise<QueryResult> {
+async function queryAlloha(
+  params: Record<string, string | number | undefined>,
+  timeoutMs: number = 2200
+): Promise<QueryResult> {
   const candidates = tokenPool.getCandidates()
   if (candidates.length === 0) return { response: null, usedToken: null }
+  const clampedTimeoutMs = Math.max(300, Math.min(timeoutMs, 4000))
 
   for (const token of candidates) {
     const searchParams = new URLSearchParams()
@@ -121,7 +130,7 @@ async function queryAlloha(params: Record<string, string | number | undefined>):
       const url = `${config.alloha.baseUrl}/?${searchParams.toString()}`
       const res = await fetch(url, {
         headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(2500),
+        signal: AbortSignal.timeout(clampedTimeoutMs),
       })
 
       if (!res.ok) {
@@ -176,6 +185,10 @@ const inFlightCatalogLookups = new Map<
   Promise<{ status: "success"; data: Record<string, unknown> } | { status: "not_found" } | { status: "error" }>
 >()
 const inFlightKpLookups = new Map<number, Promise<{ tmdbId: number | null; isTv: boolean } | null>>()
+const inFlightResolutions = new Map<
+  string,
+  Promise<{ kpId: number | null; imdbId: string | null; iframeUrl: string | null }>
+>()
 
 /**
  * Proxies an Alloha catalog lookup on the server so balancer API tokens never leave the backend.
@@ -250,77 +263,113 @@ export async function resolveAlloha(
     return cached
   }
 
-  const isValidResult = (res: AllohaResponse | null): boolean => {
-    if (!res?.data) return false
-    if (options?.isTv !== undefined) {
-      const isTvResult = res.data.category === 2 || (res.data.seasons_count !== undefined && res.data.seasons_count > 0)
-      if (isTvResult !== options.isTv) return false
+  const existing = inFlightResolutions.get(cacheKey)
+  if (existing) {
+    return existing
+  }
+
+  const pending = (async () => {
+    try {
+      const deadlineAt = Date.now() + Math.max(500, options?.maxDurationMs ?? 2000)
+      let sawHealthyResponse = false
+      let timedOutBeforeCompletion = false
+
+      const isValidResult = (res: AllohaResponse | null): boolean => {
+        if (!res?.data) return false
+        if (options?.isTv !== undefined) {
+          const isTvResult = res.data.category === 2 || (res.data.seasons_count !== undefined && res.data.seasons_count > 0)
+          if (isTvResult !== options.isTv) return false
+        }
+        return true
+      }
+
+      const runStep = async (params: Record<string, string | number | undefined>): Promise<QueryResult> => {
+        const remaining = deadlineAt - Date.now()
+        if (remaining < 250) {
+          timedOutBeforeCompletion = true
+          return { response: null, usedToken: null }
+        }
+        const q = await queryAlloha(params, Math.min(remaining, 1500))
+        if (q.usedToken) {
+          sawHealthyResponse = true
+        } else {
+          timedOutBeforeCompletion = true
+        }
+        return q
+      }
+
+      const categoryParam = options?.isTv !== undefined ? (options.isTv ? 2 : 1) : undefined
+      let result: QueryResult = { response: null, usedToken: null }
+
+      // 1. Try TMDB ID
+      if (tmdbId > 0) {
+        const q = await runStep({ tmdb: tmdbId, category: categoryParam })
+        if (isValidResult(q.response)) result = q
+      }
+
+      // 2. Try IMDB ID if TMDB failed
+      if (!result.response?.data && options?.imdbId) {
+        const q = await runStep({ imdb: options.imdbId, category: categoryParam })
+        if (isValidResult(q.response)) result = q
+      }
+
+      // 3. Try KP ID if available
+      if (!result.response?.data && options?.kpId && options.kpId > 0) {
+        const q = await runStep({ kp: options.kpId, category: categoryParam })
+        if (isValidResult(q.response)) result = q
+      }
+
+      // 4. Try title + year
+      if (!result.response?.data && options?.title) {
+        if (options.year) {
+          const q = await runStep({ name: options.title, year: options.year, category: categoryParam })
+          if (isValidResult(q.response)) result = q
+        }
+        if (!result.response?.data) {
+          const q = await runStep({ name: options.title, category: categoryParam })
+          if (isValidResult(q.response)) result = q
+        }
+      }
+
+      // 5. Try original title + year
+      if (!result.response?.data && options?.originalTitle && options.originalTitle !== options.title) {
+        if (options.year) {
+          const q = await runStep({ name: options.originalTitle, year: options.year, category: categoryParam })
+          if (isValidResult(q.response)) result = q
+        }
+        if (!result.response?.data) {
+          const q = await runStep({ name: options.originalTitle, category: categoryParam })
+          if (isValidResult(q.response)) result = q
+        }
+      }
+
+      const res = result.response
+      if (!res?.data) {
+        const emptyResult = { kpId: null, imdbId: null, iframeUrl: null }
+        // Only negative-cache when Alloha actually responded cleanly ("not found"),
+        // never when upstream timed out transiently.
+        if (sawHealthyResponse && !timedOutBeforeCompletion) {
+          allohaResolutionCache.set(cacheKey, emptyResult, { ttl: 1000 * 60 * 60 * 2 })
+        }
+        return emptyResult
+      }
+
+      const kpId = res.data.id_kp ?? null
+      const imdbId = res.data.id_imdb ?? options?.imdbId ?? null
+      // Never synthesize a fallback URL containing the secret account token into cached detail responses.
+      const rawIframe = res.data.iframe ?? null
+      const iframeUrl = rawIframe && (!result.usedToken || !rawIframe.includes(result.usedToken)) ? rawIframe : null
+
+      const resolved = { kpId, imdbId, iframeUrl }
+      allohaResolutionCache.set(cacheKey, resolved)
+      return resolved
+    } finally {
+      inFlightResolutions.delete(cacheKey)
     }
-    return true
-  }
+  })()
 
-  const categoryParam = options?.isTv !== undefined ? (options.isTv ? 2 : 1) : undefined
-  let result: QueryResult = { response: null, usedToken: null }
-
-  // 1. Try TMDB ID
-  if (tmdbId > 0) {
-    const q = await queryAlloha({ tmdb: tmdbId, category: categoryParam })
-    if (isValidResult(q.response)) result = q
-  }
-
-  // 2. Try IMDB ID if TMDB failed
-  if (!result.response?.data && options?.imdbId) {
-    const q = await queryAlloha({ imdb: options.imdbId, category: categoryParam })
-    if (isValidResult(q.response)) result = q
-  }
-
-  // 3. Try KP ID if available
-  if (!result.response?.data && options?.kpId && options.kpId > 0) {
-    const q = await queryAlloha({ kp: options.kpId, category: categoryParam })
-    if (isValidResult(q.response)) result = q
-  }
-
-  // 4. Try title + year
-  if (!result.response?.data && options?.title) {
-    if (options.year) {
-      const q = await queryAlloha({ name: options.title, year: options.year, category: categoryParam })
-      if (isValidResult(q.response)) result = q
-    }
-    if (!result.response?.data) {
-      const q = await queryAlloha({ name: options.title, category: categoryParam })
-      if (isValidResult(q.response)) result = q
-    }
-  }
-
-  // 5. Try original title + year
-  if (!result.response?.data && options?.originalTitle && options.originalTitle !== options.title) {
-    if (options.year) {
-      const q = await queryAlloha({ name: options.originalTitle, year: options.year, category: categoryParam })
-      if (isValidResult(q.response)) result = q
-    }
-    if (!result.response?.data) {
-      const q = await queryAlloha({ name: options.originalTitle, category: categoryParam })
-      if (isValidResult(q.response)) result = q
-    }
-  }
-
-  const res = result.response
-  if (!res?.data) {
-    const emptyResult = { kpId: null, imdbId: null, iframeUrl: null }
-    // Negative cache for 2 hours to avoid hammering Alloha repeatedly for missing media
-    allohaResolutionCache.set(cacheKey, emptyResult, { ttl: 1000 * 60 * 60 * 2 })
-    return emptyResult
-  }
-
-  const kpId = res.data.id_kp ?? null
-  const imdbId = res.data.id_imdb ?? options?.imdbId ?? null
-  // Never synthesize a fallback URL containing the secret account token into cached detail responses.
-  const rawIframe = res.data.iframe ?? null
-  const iframeUrl = rawIframe && (!result.usedToken || !rawIframe.includes(result.usedToken)) ? rawIframe : null
-
-  const resolved = { kpId, imdbId, iframeUrl }
-  allohaResolutionCache.set(cacheKey, resolved)
-  return resolved
+  inFlightResolutions.set(cacheKey, pending)
+  return pending
 }
 
 export async function resolveTmdbInfoByKp(kpId: number): Promise<{
