@@ -15,6 +15,8 @@ import {
 import { createResponseCacheMiddleware } from "../src/middleware/responseCache"
 import { rateLimitMiddleware } from "../src/middleware/rateLimit"
 import { ImageDiskCache } from "../src/node/imageDiskCache"
+import { createIpv4CachedAgent } from "../src/node/ipv4Dispatcher"
+import { fetch as undiciFetch } from "undici"
 import app, { normalizeUpstreamImageUrl } from "../src/index"
 import {
   fetchRemoteOverridesIfNeeded,
@@ -395,5 +397,35 @@ describe("overrides SWR loader & tmdbFetch retry", () => {
       (err: unknown) => err instanceof TmdbHttpError && err.status === 404
     )
     assert.equal(calls, 1)
+  })
+})
+
+describe("createIpv4CachedAgent DNS caching", () => {
+  it("deduplicates and caches IPv4 lookups across concurrent requests", async () => {
+    let lookupCalls = 0
+    const handle = createIpv4CachedAgent({
+      dnsTtlMs: 60_000,
+      lookupFn: async () => {
+        lookupCalls += 1
+        await new Promise((r) => setTimeout(r, 15))
+        return [{ address: "127.0.0.1", family: 4 }]
+      },
+    })
+
+    try {
+      await Promise.all([
+        undiciFetch("http://dns-cache-test.invalid:18998/a", { dispatcher: handle.agent }).catch(() => {}),
+        undiciFetch("http://dns-cache-test.invalid:18998/b", { dispatcher: handle.agent }).catch(() => {}),
+        undiciFetch("http://dns-cache-test.invalid:18998/c", { dispatcher: handle.agent }).catch(() => {}),
+      ])
+      assert.equal(lookupCalls, 1)
+      assert.equal(handle.stats().cachedHosts, 1)
+
+      // Subsequent request reuses cached IPv4 without calling lookupFn again
+      await undiciFetch("http://dns-cache-test.invalid:18998/d", { dispatcher: handle.agent }).catch(() => {})
+      assert.equal(lookupCalls, 1)
+    } finally {
+      await handle.close()
+    }
   })
 })

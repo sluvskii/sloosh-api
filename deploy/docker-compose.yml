@@ -33,6 +33,7 @@ services:
       PORT: "3000"
       HOST: "0.0.0.0"
       NODE_OPTIONS: "--dns-result-order=ipv4first"
+      UV_THREADPOOL_SIZE: "16"
       REDIS_URL: "redis://redis:6379"
       IMAGE_CACHE_DIR: "/data/image-cache"
       IMAGE_CACHE_MAX_MB: "3500"

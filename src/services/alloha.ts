@@ -171,6 +171,12 @@ export const allohaCatalogCache = new LRUCache<string, { status: "success"; data
   ttl: 1000 * 60 * 15, // 15 minutes
 })
 
+const inFlightCatalogLookups = new Map<
+  string,
+  Promise<{ status: "success"; data: Record<string, unknown> } | { status: "not_found" } | { status: "error" }>
+>()
+const inFlightKpLookups = new Map<number, Promise<{ tmdbId: number | null; isTv: boolean } | null>>()
+
 /**
  * Proxies an Alloha catalog lookup on the server so balancer API tokens never leave the backend.
  * Returns the raw `data` object expected by client parsers (with movie-scoped `token_movie` iframes,
@@ -194,26 +200,40 @@ export async function lookupAllohaCatalog(
     return cached
   }
 
+  const existing = inFlightCatalogLookups.get(cacheKey)
+  if (existing) {
+    return existing
+  }
+
   const queryObj: Record<string, string> = {}
   for (const [k, v] of normalizedEntries) {
     queryObj[k] = v
   }
 
-  const result = await queryAlloha(queryObj)
-  if (result.response?.status === "success" && result.response.data) {
-    const payload = { status: "success" as const, data: result.response.data as unknown as Record<string, unknown> }
-    allohaCatalogCache.set(cacheKey, payload)
-    return payload
-  }
+  const pending = (async () => {
+    try {
+      const result = await queryAlloha(queryObj)
+      if (result.response?.status === "success" && result.response.data) {
+        const payload = { status: "success" as const, data: result.response.data as unknown as Record<string, unknown> }
+        allohaCatalogCache.set(cacheKey, payload)
+        return payload
+      }
 
-  // Healthy token confirmed the title is not present in Alloha
-  if (result.usedToken) {
-    const notFound = { status: "not_found" as const }
-    allohaCatalogCache.set(cacheKey, notFound, { ttl: 1000 * 60 * 5 })
-    return notFound
-  }
+      // Healthy token confirmed the title is not present in Alloha
+      if (result.usedToken) {
+        const notFound = { status: "not_found" as const }
+        allohaCatalogCache.set(cacheKey, notFound, { ttl: 1000 * 60 * 5 })
+        return notFound
+      }
 
-  return { status: "error" }
+      return { status: "error" as const }
+    } finally {
+      inFlightCatalogLookups.delete(cacheKey)
+    }
+  })()
+
+  inFlightCatalogLookups.set(cacheKey, pending)
+  return pending
 }
 
 export async function resolveAlloha(
@@ -312,16 +332,32 @@ export async function resolveTmdbInfoByKp(kpId: number): Promise<{
     return cached.tmdbId !== null ? cached : null
   }
 
-  const result = await queryAlloha({ kp: kpId })
-  const res = result.response
-  if (!res?.data?.id_tmdb) {
-    kpToTmdbCache.set(kpId, { tmdbId: null, isTv: false }, { ttl: 1000 * 60 * 60 * 2 })
-    return null
+  const existing = inFlightKpLookups.get(kpId)
+  if (existing) {
+    return existing
   }
-  const isTv = res.data.category === 2 || (res.data.seasons_count !== undefined && res.data.seasons_count > 0)
-  const resolved = { tmdbId: res.data.id_tmdb, isTv }
-  kpToTmdbCache.set(kpId, resolved)
-  return resolved
+
+  const pending = (async () => {
+    try {
+      const result = await queryAlloha({ kp: kpId })
+      const res = result.response
+      if (!res?.data?.id_tmdb) {
+        if (result.usedToken) {
+          kpToTmdbCache.set(kpId, { tmdbId: null, isTv: false }, { ttl: 1000 * 60 * 60 * 2 })
+        }
+        return null
+      }
+      const isTv = res.data.category === 2 || (res.data.seasons_count !== undefined && res.data.seasons_count > 0)
+      const resolved = { tmdbId: res.data.id_tmdb, isTv }
+      kpToTmdbCache.set(kpId, resolved)
+      return resolved
+    } finally {
+      inFlightKpLookups.delete(kpId)
+    }
+  })()
+
+  inFlightKpLookups.set(kpId, pending)
+  return pending
 }
 
 export async function resolveTmdbIdByKp(kpId: number): Promise<number | null> {

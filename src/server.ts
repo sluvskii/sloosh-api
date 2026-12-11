@@ -7,13 +7,17 @@ import { setRuntimeAdapters } from "./services/runtimeAdapters"
 import { fetchRemoteOverridesIfNeeded } from "./services/overrides"
 import { createRedisAdapters, type RedisAdaptersBundle } from "./node/redisAdapter"
 import { ImageDiskCache } from "./node/imageDiskCache"
+import { createIpv4CachedAgent, installGlobalIpv4Fetch } from "./node/ipv4Dispatcher"
 
-// VPS has IPv4-only routing; disable Node 22 Happy Eyeballs IPv6 races which
-// otherwise cause multi-second stalls and spurious fetch failures to TMDB/Firebase.
+// VPS has IPv4-only routing on Alpine/musl; lock all outbound fetches strictly to
+// IPv4 with an in-memory 60s single-flight DNS cache and 60s HTTP keep-alive pool.
 dns.setDefaultResultOrder("ipv4first")
 if (typeof net.setDefaultAutoSelectFamily === "function") {
   net.setDefaultAutoSelectFamily(false)
 }
+const ipv4Dispatcher = createIpv4CachedAgent()
+installGlobalIpv4Fetch(ipv4Dispatcher)
+console.log("[sloosh-server] IPv4-only cached DNS + keep-alive fetch dispatcher enabled")
 
 const redisUrl = (process.env.REDIS_URL || "").trim()
 const imageCacheDir = (process.env.IMAGE_CACHE_DIR || "").trim()
@@ -77,6 +81,7 @@ async function shutdown(signal: string) {
     await Promise.all([
       redisBundle?.close().catch(() => {}),
       imageCache?.close().catch(() => {}),
+      ipv4Dispatcher.close().catch(() => {}),
     ])
     console.log("[sloosh-server] Shutdown complete")
     process.exit(0)

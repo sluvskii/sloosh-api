@@ -18,7 +18,8 @@
     "hono": "^4.7.1",
     "ioredis": "^6.1.1",
     "jose": "^6.2.15",
-    "lru-cache": "^11.0.2"
+    "lru-cache": "^11.0.2",
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "@types/bun": "latest",

@@ -17,6 +17,7 @@ USER node
 
 ENV NODE_ENV=production
 ENV NODE_OPTIONS="--dns-result-order=ipv4first"
+ENV UV_THREADPOOL_SIZE="16"
 ENV PORT=3000
 ENV HOST=0.0.0.0
 
