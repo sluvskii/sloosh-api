@@ -7,4 +7,3 @@ dist
 *.tsbuildinfo
 bun.lock
 .vercel
-package-lock.json

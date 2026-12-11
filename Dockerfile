@@ -3,8 +3,8 @@ FROM node:22-alpine
 WORKDIR /app
 
 # Install production + tsx runtime dependencies cleanly
-COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund && npm cache clean --force
+COPY package.json package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi && npm cache clean --force
 
 # Copy application source
 COPY tsconfig.json ./
