@@ -11,9 +11,12 @@ import { detailsCache, imageNotFoundCache, getCached } from "./services/cache"
 import { getOverride, fetchRemoteOverridesIfNeeded } from "./services/overrides"
 import { securityMiddleware } from "./middleware/security"
 import { rateLimitMiddleware } from "./middleware/rateLimit"
+import { createResponseCacheMiddleware } from "./middleware/responseCache"
+import { getRuntimeAdapters } from "./services/runtimeAdapters"
 import type { MediaDetailsDto } from "./types/models"
 
 const app = new Hono()
+const startedAtMs = Date.now()
 
 // Middlewares
 app.use("*", logger())
@@ -51,13 +54,89 @@ app.get("/", (c) => c.json({
   ]
 }))
 
-app.get("/health", (c) => c.json({ status: "ok" }))
+app.get("/health", async (c) => {
+  const adapters = getRuntimeAdapters()
+  const redisStatus = adapters.responseCache
+    ? ((await adapters.responseCache.ping().catch(() => false)) ? "ok" : "degraded")
+    : "disabled"
+  const imageCacheStats = adapters.imageCache
+    ? await adapters.imageCache.stats().catch(() => ({ enabled: true, files: 0, bytes: 0 }))
+    : { enabled: false, files: 0, bytes: 0 }
 
-// Security Middleware for API endpoints (Firebase JWT + App Check + admin guard)
+  return c.json({
+    status: "ok",
+    runtime: adapters.runtimeName || "edge",
+    uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
+    redis: redisStatus,
+    imageCache: {
+      enabled: imageCacheStats.enabled,
+      files: imageCacheStats.files,
+      mb: Math.round((imageCacheStats.bytes / (1024 * 1024)) * 10) / 10,
+    },
+  })
+})
+
+// Dynamic remote endpoint.json mirror (lets iOS clients bootstrap directly from our own domain without GitHub)
+let cachedEndpointJson: { text: string; fetchedAt: number } | null = null
+app.get("/endpoint.json", async (c) => {
+  const now = Date.now()
+  if (!cachedEndpointJson || now - cachedEndpointJson.fetchedAt > 60_000) {
+    const sources = [
+      "https://sluvskii.github.io/iOS-sloosh/endpoint.json",
+      "https://raw.githubusercontent.com/sluvskii/iOS-sloosh/main/endpoint.json",
+    ]
+    for (const src of sources) {
+      try {
+        const res = await fetch(src, {
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(4000),
+        })
+        if (res.ok) {
+          const text = await res.text()
+          JSON.parse(text)
+          cachedEndpointJson = { text, fetchedAt: now }
+          break
+        }
+      } catch {
+        // Try next mirror
+      }
+    }
+  }
+
+  if (cachedEndpointJson) {
+    return new Response(cachedEndpointJson.text, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=UTF-8",
+        "Cache-Control": "public, max-age=60, s-maxage=60",
+      },
+    })
+  }
+
+  const publicApiBase = (process.env.PUBLIC_API_BASE_URL || "").trim()
+  if (publicApiBase) {
+    return c.json({
+      apiBaseUrl: publicApiBase,
+      imagesBaseUrl: publicApiBase,
+      fallbackUrls: ["https://api.sloosh.workers.dev", "https://api-sloosh.vercel.app"],
+      balancerBaseUrl: config.alloha.baseUrl,
+      notice: null,
+      mediaOverrides: {},
+      updatedAt: new Date().toISOString(),
+    })
+  }
+
+  return c.json({ status: "error", message: "Endpoint config temporarily unavailable" }, 503)
+})
+
+// Security Middleware for API endpoints (Firebase JWT + ban check + admin guard)
 app.use("/api/*", securityMiddleware)
 
-// Per-UID/IP rate limiting (balancer tokens & scraper payloads are tightly capped)
+// Per-UID/IP rate limiting (Redis-backed on VPS, in-memory fallback on Edge)
 app.use("/api/*", rateLimitMiddleware)
+
+// Persistent SWR + stale-if-error response cache (Redis-backed on VPS, no-op on Edge)
+app.use("/api/*", createResponseCacheMiddleware((req) => Promise.resolve(app.fetch(req))))
 
 // Edge CDN Caching Middleware for sub-50ms responses & rate-limit protection
 app.use("/api/*", async (c, next) => {
@@ -158,8 +237,68 @@ function respondImageNotFound(c: any, message: string) {
 }
 
 
-// Direct streaming proxy helper to bypass ISP blocking of image.tmdb.org
+// Direct streaming proxy helper with optional NVMe disk caching & in-flight deduplication
+const inFlightImageFetches = new Map<string, Promise<{ body: Uint8Array; contentType: string } | null>>()
+
+async function fetchImageBytesDeduped(url: string): Promise<{ body: Uint8Array; contentType: string } | null> {
+  const existing = inFlightImageFetches.get(url)
+  if (existing) return existing
+
+  const promise = (async () => {
+    try {
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+          "Referer": "https://www.themoviedb.org/",
+        },
+        signal: AbortSignal.timeout(8000),
+      })
+      if (!res.ok) return null
+      const contentType = res.headers.get("content-type") || "image/jpeg"
+      const arrayBuf = await res.arrayBuffer()
+      if (arrayBuf.byteLength === 0) return null
+      return { body: new Uint8Array(arrayBuf), contentType }
+    } catch {
+      return null
+    } finally {
+      inFlightImageFetches.delete(url)
+    }
+  })()
+
+  inFlightImageFetches.set(url, promise)
+  return promise
+}
+
 async function streamImageFromUrl(url: string): Promise<Response | null> {
+  const diskCache = getRuntimeAdapters().imageCache
+  if (diskCache) {
+    const cached = await diskCache.get(url).catch(() => null)
+    if (cached) {
+      return new Response(new Uint8Array(cached.body), {
+        status: 200,
+        headers: {
+          "Content-Type": cached.contentType,
+          "Cache-Control": "public, max-age=31536000, immutable",
+          "Access-Control-Allow-Origin": "*",
+          "X-Image-Cache": "HIT",
+        },
+      })
+    }
+
+    const fetched = await fetchImageBytesDeduped(url)
+    if (!fetched) return null
+    void diskCache.set(url, fetched.body, fetched.contentType).catch(() => {})
+    return new Response(new Uint8Array(fetched.body), {
+      status: 200,
+      headers: {
+        "Content-Type": fetched.contentType,
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "Access-Control-Allow-Origin": "*",
+        "X-Image-Cache": "MISS",
+      },
+    })
+  }
+
   try {
     const res = await fetch(url, {
       headers: {

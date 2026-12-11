@@ -1,0 +1,57 @@
+{
+	# Enable HTTP/3 (QUIC) and automatic Let's Encrypt TLS certificates
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+api.slooshapp.ru {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	reverse_proxy api:3000 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		health_uri /health
+		health_interval 15s
+		health_timeout 5s
+	}
+}
+
+slooshapp.ru {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	@health path /health /endpoint.json
+	handle @health {
+		reverse_proxy api:3000 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		respond "sloosh" 200
+	}
+}
+
+# Fallback HTTP access by IP for initial verification before DNS propagates
+:80 {
+	@ip_health path /health
+	handle @ip_health {
+		reverse_proxy api:3000
+	}
+	handle {
+		respond "sloosh gateway" 200
+	}
+}

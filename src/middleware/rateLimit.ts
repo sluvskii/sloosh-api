@@ -1,4 +1,5 @@
 import type { Context, Next } from "hono"
+import { getRuntimeAdapters } from "../services/runtimeAdapters"
 
 /**
  * Best-effort in-memory sliding-window rate limiter (per edge isolate).
@@ -45,6 +46,22 @@ export async function rateLimitMiddleware(c: Context, next: Next): Promise<void 
     c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
     "unknown"
   const key = `${uid ? `uid:${uid}` : `ip:${ip}`}:${c.req.path.split("/").slice(0, 5).join("/")}`
+
+  const redisRateLimit = getRuntimeAdapters().rateLimit
+  if (redisRateLimit) {
+    const result = await redisRateLimit.increment(key, windowMs)
+    if (result) {
+      if (result.count > max) {
+        c.header("Retry-After", String(result.resetSec))
+        return c.json(
+          { status: "error", message: "Too many requests. Please slow down." },
+          429
+        )
+      }
+      await next()
+      return
+    }
+  }
 
   const now = Date.now()
   cleanup(now)

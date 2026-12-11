@@ -1,0 +1,76 @@
+import { serve } from "@hono/node-server"
+import app from "./index"
+import { config } from "./config"
+import { setRuntimeAdapters } from "./services/runtimeAdapters"
+import { createRedisAdapters, type RedisAdaptersBundle } from "./node/redisAdapter"
+import { ImageDiskCache } from "./node/imageDiskCache"
+
+const redisUrl = (process.env.REDIS_URL || "").trim()
+const imageCacheDir = (process.env.IMAGE_CACHE_DIR || "").trim()
+const imageCacheMaxMb = Math.max(64, parseInt(process.env.IMAGE_CACHE_MAX_MB || "3500", 10) || 3500)
+
+let redisBundle: RedisAdaptersBundle | null = null
+let imageCache: ImageDiskCache | null = null
+
+if (redisUrl) {
+  redisBundle = createRedisAdapters(redisUrl)
+  console.log(`[sloosh-server] Redis cache + rate limit enabled`)
+}
+
+if (imageCacheDir) {
+  imageCache = new ImageDiskCache({
+    dir: imageCacheDir,
+    maxBytes: imageCacheMaxMb * 1024 * 1024,
+  })
+  console.log(`[sloosh-server] Disk image cache enabled at ${imageCacheDir} (cap=${imageCacheMaxMb} MB)`)
+}
+
+setRuntimeAdapters({
+  responseCache: redisBundle?.responseCache,
+  rateLimit: redisBundle?.rateLimit,
+  imageCache: imageCache ?? undefined,
+  runtimeName: "node-docker",
+})
+
+const hostname = process.env.HOST || "0.0.0.0"
+const server = serve(
+  {
+    fetch: app.fetch,
+    port: config.port,
+    hostname,
+  },
+  (info) => {
+    console.log(`[sloosh-server] Listening on http://${hostname}:${info.port}`)
+  }
+)
+
+let shuttingDown = false
+async function shutdown(signal: string) {
+  if (shuttingDown) return
+  shuttingDown = true
+  console.log(`[sloosh-server] Received ${signal}, shutting down gracefully...`)
+
+  const forceTimer = setTimeout(() => {
+    console.error("[sloosh-server] Forced exit after graceful shutdown timeout")
+    process.exit(1)
+  }, 10_000)
+  forceTimer.unref()
+
+  try {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve())
+    })
+    await Promise.all([
+      redisBundle?.close().catch(() => {}),
+      imageCache?.close().catch(() => {}),
+    ])
+    console.log("[sloosh-server] Shutdown complete")
+    process.exit(0)
+  } catch (err) {
+    console.error("[sloosh-server] Shutdown error:", err)
+    process.exit(1)
+  }
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"))
+process.on("SIGINT", () => void shutdown("SIGINT"))

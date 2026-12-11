@@ -1,0 +1,90 @@
+name: Test & Deploy sloosh-api
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  deploy:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check deploy secrets configured
+        id: check
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          if [ -n "$VPS_HOST" ] && [ -n "$VPS_SSH_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping VPS deploy: VPS_HOST / VPS_SSH_KEY secrets not configured yet."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.ready == 'true'
+
+      - name: Sync repo and rebuild container on VPS
+        if: steps.check.outputs.ready == 'true'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER || 'deploy' }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          # Sync repository cleanly to /opt/sloosh/app (preserves /opt/sloosh/.env and /opt/sloosh/data)
+          rsync -az --delete \
+            --exclude '.git' \
+            --exclude 'node_modules' \
+            --exclude '.env' \
+            --exclude '.env.*' \
+            -e "ssh -i ~/.ssh/id_deploy" \
+            ./ "${VPS_USER}@${VPS_HOST}:/opt/sloosh/app/"
+
+          # Tag current working image for rollback, build new image, swap & verify /health
+          ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" 'bash -s' <<'EOF'
+            set -euo pipefail
+            cd /opt/sloosh/app/deploy
+            if docker image inspect sloosh-api:latest >/dev/null 2>&1; then
+              docker tag sloosh-api:latest sloosh-api:previous
+            fi
+            docker compose build api
+            docker compose up -d --no-deps --force-recreate api
+            docker compose up -d caddy redis
+
+            for i in $(seq 1 20); do
+              if docker exec sloosh-api wget -q -O - http://127.0.0.1:3000/health | grep -q '"status":"ok"'; then
+                echo "Healthcheck passed!"
+                docker image prune -f >/dev/null 2>&1 || true
+                exit 0
+              fi
+              sleep 1
+            done
+
+            echo "Healthcheck failed! Rolling back to previous image..."
+            if docker image inspect sloosh-api:previous >/dev/null 2>&1; then
+              docker tag sloosh-api:previous sloosh-api:latest
+              docker compose up -d --no-deps --force-recreate api
+            fi
+            exit 1
+          EOF

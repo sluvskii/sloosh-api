@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "bun --watch src/index.ts",
     "start": "bun src/index.ts",
+    "start:node": "node --import tsx src/server.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
     "preview": "node --import tsx tools/preview/server.ts",
@@ -15,6 +16,7 @@
   "dependencies": {
     "@hono/node-server": "^1.13.8",
     "hono": "^4.7.1",
+    "ioredis": "^6.1.1",
     "jose": "^6.2.15",
     "lru-cache": "^11.0.2"
   },
