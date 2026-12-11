@@ -1,7 +1,9 @@
 {
-	# Enable HTTP/3 (QUIC) and automatic Let's Encrypt TLS certificates
+	# Disable HTTP/3 (QUIC / UDP 443): Russian ISPs/TSPU throttle and drop UDP 443
+	# streams mid-transfer, causing incomplete image downloads on iOS.
+	# HTTP/2 over TLS 1.3 + TCP BBR multiplexes reliably without UDP drops.
 	servers {
-		protocols h1 h2 h3
+		protocols h1 h2
 	}
 }
 

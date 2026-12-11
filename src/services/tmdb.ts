@@ -83,14 +83,41 @@ export async function tmdbFetch<T>(
   options: TmdbFetchOptions = {},
 ): Promise<T> {
   const url = buildUrl(endpoint, params)
-  const res = await fetch(url, {
-    headers: buildHeaders(),
-    signal: options.signal ?? AbortSignal.timeout(options.timeoutMs ?? 8000),
-  })
-  if (!res.ok) {
-    throw new TmdbHttpError(res.status, `TMDB error ${res.status}: ${res.statusText} at ${endpoint}`)
+  const headers = buildHeaders()
+  const timeoutMs = options.timeoutMs ?? 6000
+  const maxAttempts = 2
+
+  let lastError: unknown
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers,
+        signal: options.signal ?? AbortSignal.timeout(timeoutMs),
+      })
+      if (!res.ok) {
+        const httpErr = new TmdbHttpError(res.status, `TMDB error ${res.status}: ${res.statusText} at ${endpoint}`)
+        // Only retry transient upstream statuses (429 / 5xx), never 400/401/403/404.
+        if (attempt < maxAttempts && (res.status === 429 || res.status >= 500) && !options.signal?.aborted) {
+          lastError = httpErr
+          await new Promise((r) => setTimeout(r, 150))
+          continue
+        }
+        throw httpErr
+      }
+      return res.json() as Promise<T>
+    } catch (err) {
+      if (err instanceof TmdbHttpError) {
+        throw err
+      }
+      lastError = err
+      if (attempt < maxAttempts && !options.signal?.aborted) {
+        await new Promise((r) => setTimeout(r, 150))
+        continue
+      }
+      throw err
+    }
   }
-  return res.json() as Promise<T>
+  throw lastError
 }
 
 const tmdbSubrequestCache = new LRUCache<string, any>({

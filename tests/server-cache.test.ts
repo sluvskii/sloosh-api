@@ -15,6 +15,14 @@ import {
 import { createResponseCacheMiddleware } from "../src/middleware/responseCache"
 import { rateLimitMiddleware } from "../src/middleware/rateLimit"
 import { ImageDiskCache } from "../src/node/imageDiskCache"
+import app, { normalizeUpstreamImageUrl } from "../src/index"
+import {
+  fetchRemoteOverridesIfNeeded,
+  getOverride,
+  normalizeOverrideImageUrl,
+  resetOverridesStateForTesting,
+} from "../src/services/overrides"
+import { tmdbFetch, TmdbHttpError } from "../src/services/tmdb"
 
 function createMemoryResponseCache() {
   const store = new Map<string, CachedHttpEntry>()
@@ -227,5 +235,165 @@ describe("ImageDiskCache", () => {
     } finally {
       await cache.close()
     }
+  })
+})
+
+describe("image proxy resilience & URL normalization", () => {
+  const originalFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    resetRuntimeAdapters()
+  })
+
+  it("unwraps internal/legacy proxy image URLs back to canonical TMDB upstream URLs", () => {
+    assert.equal(
+      normalizeUpstreamImageUrl("https://api.slooshapp.ru/api/v1/images/tmdb/original/abc123.jpg?sloosh_artwork_rev=2"),
+      "https://image.tmdb.org/t/p/original/abc123.jpg"
+    )
+    assert.equal(
+      normalizeUpstreamImageUrl("https://api.sloosh.workers.dev/api/v1/images/tmdb/w500/poster.png"),
+      "https://image.tmdb.org/t/p/w500/poster.png"
+    )
+    assert.equal(
+      normalizeUpstreamImageUrl("https://cdn.example.com/custom.jpg"),
+      "https://cdn.example.com/custom.jpg"
+    )
+  })
+
+  it("retries transient upstream errors once and caches the recovered image", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "sloosh-img-retry-"))
+    const diskCache = new ImageDiskCache({ dir: tempDir, maxBytes: 10 * 1024 * 1024, pruneIntervalMs: 0 })
+    setRuntimeAdapters({ imageCache: diskCache })
+
+    let calls = 0
+    const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7])
+    globalThis.fetch = (async () => {
+      calls += 1
+      if (calls === 1) {
+        throw new Error("Transient IPv6/network blip")
+      }
+      return new Response(fakeJpeg, {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg" },
+      })
+    }) as typeof fetch
+
+    try {
+      const res1 = await app.fetch(new Request("http://test/api/v1/images/tmdb/w500/retry_test_ok.jpg"))
+      assert.equal(res1.status, 200)
+      assert.equal(res1.headers.get("X-Image-Cache"), "MISS")
+      assert.equal(res1.headers.get("Content-Length"), String(fakeJpeg.byteLength))
+      assert.equal(calls, 2)
+
+      // Allow fire-and-forget disk write to complete
+      await new Promise((r) => setTimeout(r, 30))
+
+      const res2 = await app.fetch(new Request("http://test/api/v1/images/tmdb/w500/retry_test_ok.jpg"))
+      assert.equal(res2.status, 200)
+      assert.equal(res2.headers.get("X-Image-Cache"), "HIT")
+      assert.equal(calls, 2)
+    } finally {
+      await diskCache.close()
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it("returns 502 no-store (never fake 404) on persistent transient upstream error", async () => {
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls += 1
+      return new Response("Bad Gateway", { status: 503 })
+    }) as typeof fetch
+
+    const res = await app.fetch(new Request("http://test/api/v1/images/tmdb/original/transient_fail.jpg"))
+    assert.equal(res.status, 502)
+    assert.equal(res.headers.get("Cache-Control"), "no-store")
+    assert.equal(calls, 2)
+  })
+
+  it("returns 404 without retrying when upstream explicitly returns 404", async () => {
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls += 1
+      return new Response("Not Found", { status: 404 })
+    }) as typeof fetch
+
+    const res = await app.fetch(new Request("http://test/api/v1/images/tmdb/w500/truly_missing.jpg"))
+    assert.equal(res.status, 404)
+    assert.equal(calls, 1)
+  })
+})
+
+describe("overrides SWR loader & tmdbFetch retry", () => {
+  const originalFetch = globalThis.fetch
+
+  beforeEach(() => {
+    resetOverridesStateForTesting()
+  })
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    resetOverridesStateForTesting()
+  })
+
+  it("deduplicates cold-start override fetches and normalizes legacy proxy URLs", async () => {
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls += 1
+      await new Promise((r) => setTimeout(r, 20))
+      return new Response(
+        JSON.stringify({
+          tv_76479: {
+            mediaId: "tv_76479",
+            tmdbId: 76479,
+            backdropUrl: "https://api.sloosh.workers.dev/api/v1/images/tmdb/original/boys.jpg",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    }) as typeof fetch
+
+    await Promise.all([
+      fetchRemoteOverridesIfNeeded(),
+      fetchRemoteOverridesIfNeeded(),
+      fetchRemoteOverridesIfNeeded(),
+    ])
+
+    assert.equal(calls, 1)
+    const ov = getOverride("tv_76479")
+    assert.ok(ov)
+    const normalized = normalizeOverrideImageUrl(ov?.backdropUrl)
+    assert.ok(normalized?.endsWith("/original/boys.jpg"))
+  })
+
+  it("retries tmdbFetch once on transient 503 and never retries 404", async () => {
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls += 1
+      if (calls === 1) {
+        return new Response("Unavailable", { status: 503 })
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    }) as typeof fetch
+
+    const data = await tmdbFetch<{ ok: boolean }>("/movie/1")
+    assert.equal(data.ok, true)
+    assert.equal(calls, 2)
+
+    calls = 0
+    globalThis.fetch = (async () => {
+      calls += 1
+      return new Response("Not Found", { status: 404 })
+    }) as typeof fetch
+
+    await assert.rejects(
+      () => tmdbFetch("/movie/999999999"),
+      (err: unknown) => err instanceof TmdbHttpError && err.status === 404
+    )
+    assert.equal(calls, 1)
   })
 })

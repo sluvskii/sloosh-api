@@ -1,9 +1,19 @@
+import dns from "node:dns"
+import net from "node:net"
 import { serve } from "@hono/node-server"
 import app from "./index"
 import { config } from "./config"
 import { setRuntimeAdapters } from "./services/runtimeAdapters"
+import { fetchRemoteOverridesIfNeeded } from "./services/overrides"
 import { createRedisAdapters, type RedisAdaptersBundle } from "./node/redisAdapter"
 import { ImageDiskCache } from "./node/imageDiskCache"
+
+// VPS has IPv4-only routing; disable Node 22 Happy Eyeballs IPv6 races which
+// otherwise cause multi-second stalls and spurious fetch failures to TMDB/Firebase.
+dns.setDefaultResultOrder("ipv4first")
+if (typeof net.setDefaultAutoSelectFamily === "function") {
+  net.setDefaultAutoSelectFamily(false)
+}
 
 const redisUrl = (process.env.REDIS_URL || "").trim()
 const imageCacheDir = (process.env.IMAGE_CACHE_DIR || "").trim()
@@ -31,6 +41,10 @@ setRuntimeAdapters({
   imageCache: imageCache ?? undefined,
   runtimeName: "node-docker",
 })
+
+// Prewarm curated artwork overrides in the background on startup so the very
+// first user request never waits for Firebase RTDB.
+void fetchRemoteOverridesIfNeeded(true).catch(() => {})
 
 const hostname = process.env.HOST || "0.0.0.0"
 const server = serve(

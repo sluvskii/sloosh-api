@@ -1,3 +1,4 @@
+import { config } from "../config"
 import type { MediaDetailsDto, MediaDto } from "../types/models"
 
 export interface MediaArtworkOverrideDto {
@@ -26,84 +27,167 @@ const getFirebaseItemUrl = (id: string, authToken?: string) => {
 // In-memory cache across requests on this instance
 const memoryOverrides = new Map<string, MediaArtworkOverrideDto>()
 
-// Remote config loader
+// Remote config loader (single-flight + non-blocking SWR after initial load)
 let lastRemoteFetchTime = 0
-const REMOTE_FETCH_COOLDOWN_MS = 1000 * 5 // 5 seconds cooldown for rapid cross-instance edge synchronization
+let lastLocalMutationAt = 0
+let hasCompletedInitialFetch = false
+let inFlightFetch: Promise<void> | null = null
+const REMOTE_FETCH_COOLDOWN_MS = 1000 * 60 // 60 seconds cooldown; refreshes run in background after initial load
+const FAILED_RETRY_DELAY_MS = 1000 * 15 // Retry failed remote loads in background after 15 seconds
 
-export async function fetchRemoteOverridesIfNeeded(force: boolean = false): Promise<void> {
-  const now = Date.now()
-  if (!force && now - lastRemoteFetchTime < REMOTE_FETCH_COOLDOWN_MS && memoryOverrides.size > 0) {
-    return
+function indexOverrideIntoMap(target: Map<string, MediaArtworkOverrideDto>, override: MediaArtworkOverrideDto): void {
+  const mediaId = String(override.mediaId || "").trim()
+  if (mediaId) {
+    target.set(mediaId, override)
+    target.set(mediaId.replace(/^kp_/, ""), override)
+    target.set(mediaId.replace(/^tmdb_/, ""), override)
   }
-  lastRemoteFetchTime = now
+  if (override.tmdbId && override.tmdbId > 0) {
+    target.set(String(override.tmdbId), override)
+    target.set(`tmdb_${override.tmdbId}`, override)
+  }
+  if (override.kpId && override.kpId > 0) {
+    target.set(String(override.kpId), override)
+    target.set(`kp_${override.kpId}`, override)
+  }
+}
+
+async function performRemoteOverridesFetch(): Promise<void> {
+  const startedAt = Date.now()
+  lastRemoteFetchTime = startedAt
 
   // 1. Primary durable store: Firebase Realtime Database
+  let firebaseOk = false
   try {
     const res = await fetch(FIREBASE_OVERRIDES_URL, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(3500),
+      signal: AbortSignal.timeout(2500),
     })
     if (res.ok) {
+      firebaseOk = true
       const data = await res.json() as any
-      if (data && typeof data === "object") {
-        for (const [_, item] of Object.entries(data)) {
-          if (item && typeof item === "object") {
-            saveOverrideToMemory(item as MediaArtworkOverrideDto)
+      if (startedAt >= lastLocalMutationAt) {
+        if (data && typeof data === "object") {
+          const nextMap = new Map<string, MediaArtworkOverrideDto>()
+          for (const [_, item] of Object.entries(data)) {
+            if (item && typeof item === "object") {
+              indexOverrideIntoMap(nextMap, item as MediaArtworkOverrideDto)
+            }
           }
+          memoryOverrides.clear()
+          for (const [k, v] of nextMap) {
+            memoryOverrides.set(k, v)
+          }
+        } else if (data === null) {
+          memoryOverrides.clear()
         }
-        return
       }
+      hasCompletedInitialFetch = true
+      return
     }
   } catch (err) {
     console.error("[Overrides] Firebase fetch error:", err)
   }
 
   // 2. Fallback store: endpoint.json hosted on GitHub raw / Pages
-  const backupUrls = [
-    "https://raw.githubusercontent.com/sluvskii/iOS-sloosh/main/endpoint.json",
-    "https://sluvskii.github.io/iOS-sloosh/endpoint.json",
-  ]
+  // Only query GitHub backups if we have no overrides loaded yet; never block or
+  // waste outbound bandwidth on transient Firebase blips once memory is warm.
+  if (!firebaseOk && memoryOverrides.size === 0) {
+    const backupUrls = [
+      "https://raw.githubusercontent.com/sluvskii/iOS-sloosh/main/endpoint.json",
+      "https://sluvskii.github.io/iOS-sloosh/endpoint.json",
+    ]
 
-  for (const url of backupUrls) {
-    try {
-      const res = await fetch(url, {
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(3000),
-      })
-      if (!res.ok) continue
-      const data = await res.json() as any
-      if (data && typeof data.mediaOverrides === "object" && data.mediaOverrides !== null) {
-        for (const [_, item] of Object.entries(data.mediaOverrides as Record<string, MediaArtworkOverrideDto>)) {
-          if (item && typeof item === "object") {
-            saveOverrideToMemory(item)
+    for (const url of backupUrls) {
+      try {
+        const res = await fetch(url, {
+          headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(2500),
+        })
+        if (!res.ok) continue
+        const data = await res.json() as any
+        if (data && typeof data.mediaOverrides === "object" && data.mediaOverrides !== null) {
+          for (const [_, item] of Object.entries(data.mediaOverrides as Record<string, MediaArtworkOverrideDto>)) {
+            if (item && typeof item === "object") {
+              saveOverrideToMemory(item)
+            }
           }
+          hasCompletedInitialFetch = true
+          return
         }
-        break
+      } catch {
+        // Continue to next backup URL
       }
-    } catch {
-      // Continue to next backup URL
     }
   }
+
+  // Allow future requests to continue immediately without blocking and retry in background soon.
+  hasCompletedInitialFetch = true
+  lastRemoteFetchTime = Date.now() - REMOTE_FETCH_COOLDOWN_MS + FAILED_RETRY_DELAY_MS
+}
+
+function triggerSingleFlightFetch(): Promise<void> {
+  if (!inFlightFetch) {
+    inFlightFetch = performRemoteOverridesFetch().finally(() => {
+      inFlightFetch = null
+    })
+  }
+  return inFlightFetch
+}
+
+export async function fetchRemoteOverridesIfNeeded(force: boolean = false): Promise<void> {
+  if (force) {
+    return triggerSingleFlightFetch()
+  }
+
+  const now = Date.now()
+  if (now - lastRemoteFetchTime < REMOTE_FETCH_COOLDOWN_MS && (hasCompletedInitialFetch || memoryOverrides.size > 0)) {
+    return
+  }
+
+  if (hasCompletedInitialFetch) {
+    // Non-blocking SWR: serve in-memory overrides immediately and refresh in background.
+    void triggerSingleFlightFetch().catch(() => {})
+    return
+  }
+
+  // Cold start (first load only): await deduplicated fetch so concurrent requests share one call.
+  return triggerSingleFlightFetch()
+}
+
+export function resetOverridesStateForTesting(): void {
+  memoryOverrides.clear()
+  lastRemoteFetchTime = 0
+  lastLocalMutationAt = 0
+  hasCompletedInitialFetch = false
+  inFlightFetch = null
 }
 
 function saveOverrideToMemory(override: MediaArtworkOverrideDto): void {
-  const mediaId = String(override.mediaId || "").trim()
-  if (mediaId) {
-    memoryOverrides.set(mediaId, override)
-    memoryOverrides.set(mediaId.replace(/^kp_/, ""), override)
-    memoryOverrides.set(mediaId.replace(/^tmdb_/, ""), override)
+  indexOverrideIntoMap(memoryOverrides, override)
+}
+
+const LEGACY_TMDB_PROXY_RE = /^https?:\/\/(?:api\.sloosh\.workers\.dev|api-sloosh\.vercel\.app)\/api\/v1\/images\/tmdb(\/.*)$/i
+const RAW_TMDB_IMAGE_RE = /^https?:\/\/image\.tmdb\.org\/t\/p(\/.*)$/i
+
+export function normalizeOverrideImageUrl(url?: string | null): string | undefined {
+  if (!url) return undefined
+  const trimmed = url.trim()
+  if (!trimmed) return undefined
+  const activeBase = config.tmdb.imageBaseUrl.replace(/\/+$/, "")
+  const proxyMatch = trimmed.match(LEGACY_TMDB_PROXY_RE)
+  if (proxyMatch) {
+    return `${activeBase}${proxyMatch[1]}`
   }
-  if (override.tmdbId && override.tmdbId > 0) {
-    memoryOverrides.set(String(override.tmdbId), override)
-    memoryOverrides.set(`tmdb_${override.tmdbId}`, override)
+  const tmdbMatch = trimmed.match(RAW_TMDB_IMAGE_RE)
+  if (tmdbMatch) {
+    return `${activeBase}${tmdbMatch[1]}`
   }
-  if (override.kpId && override.kpId > 0) {
-    memoryOverrides.set(String(override.kpId), override)
-    memoryOverrides.set(`kp_${override.kpId}`, override)
-  }
+  return trimmed
 }
 
 export async function saveOverride(override: MediaArtworkOverrideDto, authToken?: string): Promise<MediaArtworkOverrideDto> {
+  lastLocalMutationAt = Date.now()
   saveOverrideToMemory(override)
 
   const cleanId = String(override.mediaId || override.tmdbId || override.kpId || "").trim()
@@ -126,6 +210,7 @@ export async function saveOverride(override: MediaArtworkOverrideDto, authToken?
 }
 
 export async function deleteOverride(id: string, authToken?: string): Promise<boolean> {
+  lastLocalMutationAt = Date.now()
   const clean = id.trim()
   const found = memoryOverrides.get(clean)
 
@@ -189,29 +274,39 @@ export function applyOverridesToDetails(details: MediaDetailsDto): void {
   const override = getOverride(details.id, tmdb, kp)
   if (!override) return
 
-  if (override.logoUrl) {
-    details.logo = override.logoUrl
+  const logoUrl = normalizeOverrideImageUrl(override.logoUrl)
+  const posterUrl = normalizeOverrideImageUrl(override.posterUrl)
+  const textlessPosterUrl = normalizeOverrideImageUrl(override.textlessPosterUrl)
+  const backdropUrl = normalizeOverrideImageUrl(override.backdropUrl)
+
+  if (logoUrl) {
+    details.logo = logoUrl
   }
-  if (override.posterUrl) {
-    details.poster = override.posterUrl
-    details.posterUrl = override.posterUrl
+  if (posterUrl) {
+    details.poster = posterUrl
+    details.posterUrl = posterUrl
   }
-  if (override.textlessPosterUrl) {
-    details.textlessPoster = override.textlessPosterUrl
-    details.textlessPosterUrl = override.textlessPosterUrl
+  if (textlessPosterUrl) {
+    details.textlessPoster = textlessPosterUrl
+    details.textlessPosterUrl = textlessPosterUrl
   }
-  if (override.backdropUrl) {
-    details.backdrop = override.backdropUrl
-    details.backdropUrl = override.backdropUrl
+  if (backdropUrl) {
+    details.backdrop = backdropUrl
+    details.backdropUrl = backdropUrl
   }
   if (override.backdropUrls && Array.isArray(override.backdropUrls) && override.backdropUrls.length > 0) {
-    details.backdrops = override.backdropUrls
-  } else if (override.backdropUrl) {
+    const normalizedBackdrops = override.backdropUrls
+      .map((u) => normalizeOverrideImageUrl(u))
+      .filter((u): u is string => Boolean(u))
+    if (normalizedBackdrops.length > 0) {
+      details.backdrops = normalizedBackdrops
+    }
+  } else if (backdropUrl) {
     if (details.backdrops && Array.isArray(details.backdrops)) {
-      const existing = details.backdrops.filter(b => b !== override.backdropUrl)
-      details.backdrops = [override.backdropUrl, ...existing]
+      const existing = details.backdrops.filter(b => b !== backdropUrl)
+      details.backdrops = [backdropUrl, ...existing]
     } else {
-      details.backdrops = [override.backdropUrl]
+      details.backdrops = [backdropUrl]
     }
   }
   if (override.backdropFocusX !== undefined && override.backdropFocusX !== null) {
@@ -229,20 +324,25 @@ export function applyOverridesToMedia(media: MediaDto): void {
   const override = getOverride(media.id, tmdb, kp)
   if (!override) return
 
-  if (override.posterUrl) {
-    media.poster = override.posterUrl
-    media.posterUrl = override.posterUrl
+  const posterUrl = normalizeOverrideImageUrl(override.posterUrl)
+  const textlessPosterUrl = normalizeOverrideImageUrl(override.textlessPosterUrl)
+  const backdropUrl = normalizeOverrideImageUrl(override.backdropUrl)
+  const logoUrl = normalizeOverrideImageUrl(override.logoUrl)
+
+  if (posterUrl) {
+    media.poster = posterUrl
+    media.posterUrl = posterUrl
   }
-  if (override.textlessPosterUrl) {
-    media.textlessPoster = override.textlessPosterUrl
-    media.textlessPosterUrl = override.textlessPosterUrl
+  if (textlessPosterUrl) {
+    media.textlessPoster = textlessPosterUrl
+    media.textlessPosterUrl = textlessPosterUrl
   }
-  if (override.backdropUrl) {
-    media.backdrop = override.backdropUrl
-    media.backdropUrl = override.backdropUrl
+  if (backdropUrl) {
+    media.backdrop = backdropUrl
+    media.backdropUrl = backdropUrl
   }
-  if (override.logoUrl) {
-    media.logo = override.logoUrl
+  if (logoUrl) {
+    media.logo = logoUrl
   }
 }
 

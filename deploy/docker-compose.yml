@@ -6,7 +6,6 @@ services:
     ports:
       - "80:80"
       - "443:443"
-      - "443:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - /opt/sloosh/data/caddy/data:/data
@@ -33,6 +32,7 @@ services:
     environment:
       PORT: "3000"
       HOST: "0.0.0.0"
+      NODE_OPTIONS: "--dns-result-order=ipv4first"
       REDIS_URL: "redis://redis:6379"
       IMAGE_CACHE_DIR: "/data/image-cache"
       IMAGE_CACHE_MAX_MB: "3500"

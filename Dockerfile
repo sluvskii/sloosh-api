@@ -16,6 +16,7 @@ RUN mkdir -p /data/image-cache && chown -R node:node /app /data/image-cache
 USER node
 
 ENV NODE_ENV=production
+ENV NODE_OPTIONS="--dns-result-order=ipv4first"
 ENV PORT=3000
 ENV HOST=0.0.0.0
 

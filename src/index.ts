@@ -78,29 +78,46 @@ app.get("/health", async (c) => {
 
 // Dynamic remote endpoint.json mirror (lets iOS clients bootstrap directly from our own domain without GitHub)
 let cachedEndpointJson: { text: string; fetchedAt: number } | null = null
+let inFlightEndpointRefresh: Promise<void> | null = null
+
+async function refreshEndpointJsonCache(): Promise<void> {
+  const sources = [
+    "https://sluvskii.github.io/iOS-sloosh/endpoint.json",
+    "https://raw.githubusercontent.com/sluvskii/iOS-sloosh/main/endpoint.json",
+  ]
+  for (const src of sources) {
+    try {
+      const res = await fetch(src, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(4000),
+      })
+      if (res.ok) {
+        const text = await res.text()
+        JSON.parse(text)
+        cachedEndpointJson = { text, fetchedAt: Date.now() }
+        return
+      }
+    } catch {
+      // Try next mirror
+    }
+  }
+}
+
 app.get("/endpoint.json", async (c) => {
   const now = Date.now()
-  if (!cachedEndpointJson || now - cachedEndpointJson.fetchedAt > 60_000) {
-    const sources = [
-      "https://sluvskii.github.io/iOS-sloosh/endpoint.json",
-      "https://raw.githubusercontent.com/sluvskii/iOS-sloosh/main/endpoint.json",
-    ]
-    for (const src of sources) {
-      try {
-        const res = await fetch(src, {
-          headers: { Accept: "application/json" },
-          signal: AbortSignal.timeout(4000),
-        })
-        if (res.ok) {
-          const text = await res.text()
-          JSON.parse(text)
-          cachedEndpointJson = { text, fetchedAt: now }
-          break
-        }
-      } catch {
-        // Try next mirror
-      }
+  if (!cachedEndpointJson) {
+    if (!inFlightEndpointRefresh) {
+      inFlightEndpointRefresh = refreshEndpointJsonCache().finally(() => {
+        inFlightEndpointRefresh = null
+      })
     }
+    await inFlightEndpointRefresh
+  } else if (now - cachedEndpointJson.fetchedAt > 60_000 && !inFlightEndpointRefresh) {
+    // Non-blocking SWR refresh once warm
+    inFlightEndpointRefresh = refreshEndpointJsonCache().finally(() => {
+      inFlightEndpointRefresh = null
+    })
+    void inFlightEndpointRefresh
   }
 
   if (cachedEndpointJson) {
@@ -230,36 +247,93 @@ const VALID_TMDB_IMAGE_SIZES = new Set([
   "w45", "w92", "w154", "w185", "w300", "w342", "w500", "w780", "w1280", "h632", "original",
 ])
 const VALID_TMDB_IMAGE_PATH = /^\/[a-zA-Z0-9_.-]+\.(jpg|jpeg|png|webp|svg)$/i
+const PROXY_TMDB_IMAGE_URL_RE = /\/api\/v1\/images\/tmdb\/(w45|w92|w154|w185|w300|w342|w500|w780|w1280|h632|original)(\/[a-zA-Z0-9_.-]+\.(?:jpg|jpeg|png|webp|svg))(?:\?.*)?$/i
+
+/**
+ * Unwraps any internal proxy image URL (api.slooshapp.ru, api.sloosh.workers.dev,
+ * api-sloosh.vercel.app) back to its canonical upstream TMDB URL so server-side
+ * handlers never make hairpin self-requests and always share one NVMe cache key.
+ */
+export function normalizeUpstreamImageUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  const match = trimmed.match(PROXY_TMDB_IMAGE_URL_RE)
+  if (match) {
+    return `https://image.tmdb.org/t/p/${match[1]}${match[2]}`
+  }
+  return trimmed
+}
 
 function respondImageNotFound(c: any, message: string) {
   c.header("Cache-Control", "public, max-age=300, s-maxage=300")
   return c.text(message, 404)
 }
 
+function respondImageUpstreamError(c: any, message: string) {
+  c.header("Cache-Control", "no-store")
+  return c.text(message, 502)
+}
 
-// Direct streaming proxy helper with optional NVMe disk caching & in-flight deduplication
-const inFlightImageFetches = new Map<string, Promise<{ body: Uint8Array; contentType: string } | null>>()
+type ImageFetchOutcome =
+  | { kind: "ok"; body: Uint8Array; contentType: string }
+  | { kind: "not_found" }
+  | { kind: "upstream_error" }
 
-async function fetchImageBytesDeduped(url: string): Promise<{ body: Uint8Array; contentType: string } | null> {
+type StreamImageOutcome =
+  | { kind: "ok"; response: Response }
+  | { kind: "not_found" }
+  | { kind: "upstream_error" }
+
+const IMAGE_UPSTREAM_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+  "Referer": "https://www.themoviedb.org/",
+}
+
+// Direct streaming proxy helper with optional NVMe disk caching, retry & in-flight deduplication
+const inFlightImageFetches = new Map<string, Promise<ImageFetchOutcome>>()
+
+async function fetchImageBytesDeduped(rawUrl: string): Promise<ImageFetchOutcome> {
+  const url = normalizeUpstreamImageUrl(rawUrl)
   const existing = inFlightImageFetches.get(url)
   if (existing) return existing
 
-  const promise = (async () => {
+  const promise = (async (): Promise<ImageFetchOutcome> => {
+    const maxAttempts = 2
     try {
-      const res = await fetch(url, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
-          "Referer": "https://www.themoviedb.org/",
-        },
-        signal: AbortSignal.timeout(8000),
-      })
-      if (!res.ok) return null
-      const contentType = res.headers.get("content-type") || "image/jpeg"
-      const arrayBuf = await res.arrayBuffer()
-      if (arrayBuf.byteLength === 0) return null
-      return { body: new Uint8Array(arrayBuf), contentType }
-    } catch {
-      return null
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const res = await fetch(url, {
+            headers: IMAGE_UPSTREAM_HEADERS,
+            signal: AbortSignal.timeout(6000),
+          })
+          if (res.status === 404 || res.status === 410) {
+            return { kind: "not_found" }
+          }
+          if (!res.ok) {
+            if (attempt < maxAttempts && (res.status === 429 || res.status >= 500)) {
+              await new Promise((r) => setTimeout(r, 150))
+              continue
+            }
+            return { kind: "upstream_error" }
+          }
+          const contentType = res.headers.get("content-type") || "image/jpeg"
+          const arrayBuf = await res.arrayBuffer()
+          if (arrayBuf.byteLength === 0) {
+            if (attempt < maxAttempts) {
+              await new Promise((r) => setTimeout(r, 150))
+              continue
+            }
+            return { kind: "upstream_error" }
+          }
+          return { kind: "ok", body: new Uint8Array(arrayBuf), contentType }
+        } catch {
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 150))
+            continue
+          }
+          return { kind: "upstream_error" }
+        }
+      }
+      return { kind: "upstream_error" }
     } finally {
       inFlightImageFetches.delete(url)
     }
@@ -269,60 +343,93 @@ async function fetchImageBytesDeduped(url: string): Promise<{ body: Uint8Array; 
   return promise
 }
 
-async function streamImageFromUrl(url: string): Promise<Response | null> {
+async function streamImageFromUrl(rawUrl: string): Promise<StreamImageOutcome> {
+  const url = normalizeUpstreamImageUrl(rawUrl)
   const diskCache = getRuntimeAdapters().imageCache
   if (diskCache) {
     const cached = await diskCache.get(url).catch(() => null)
     if (cached) {
-      return new Response(new Uint8Array(cached.body), {
-        status: 200,
-        headers: {
-          "Content-Type": cached.contentType,
-          "Cache-Control": "public, max-age=31536000, immutable",
-          "Access-Control-Allow-Origin": "*",
-          "X-Image-Cache": "HIT",
-        },
-      })
+      const body = new Uint8Array(cached.body)
+      return {
+        kind: "ok",
+        response: new Response(body, {
+          status: 200,
+          headers: {
+            "Content-Type": cached.contentType,
+            "Content-Length": String(body.byteLength),
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "Access-Control-Allow-Origin": "*",
+            "X-Image-Cache": "HIT",
+          },
+        }),
+      }
     }
 
     const fetched = await fetchImageBytesDeduped(url)
-    if (!fetched) return null
+    if (fetched.kind !== "ok") return fetched
     void diskCache.set(url, fetched.body, fetched.contentType).catch(() => {})
-    return new Response(new Uint8Array(fetched.body), {
-      status: 200,
-      headers: {
-        "Content-Type": fetched.contentType,
-        "Cache-Control": "public, max-age=31536000, immutable",
-        "Access-Control-Allow-Origin": "*",
-        "X-Image-Cache": "MISS",
-      },
-    })
+    const body = new Uint8Array(fetched.body)
+    return {
+      kind: "ok",
+      response: new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": fetched.contentType,
+          "Content-Length": String(body.byteLength),
+          "Cache-Control": "public, max-age=31536000, immutable",
+          "Access-Control-Allow-Origin": "*",
+          "X-Image-Cache": "MISS",
+        },
+      }),
+    }
   }
 
-  try {
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
-        "Referer": "https://www.themoviedb.org/",
-      },
-      signal: AbortSignal.timeout(6000),
-    })
-    if (!res.ok) return null
-    const contentType = res.headers.get("content-type") || "image/jpeg"
-    return new Response(res.body, {
-      status: 200,
-      headers: {
+  const maxAttempts = 2
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: IMAGE_UPSTREAM_HEADERS,
+        signal: AbortSignal.timeout(6000),
+      })
+      if (res.status === 404 || res.status === 410) {
+        return { kind: "not_found" }
+      }
+      if (!res.ok) {
+        if (attempt < maxAttempts && (res.status === 429 || res.status >= 500)) {
+          await new Promise((r) => setTimeout(r, 150))
+          continue
+        }
+        return { kind: "upstream_error" }
+      }
+      const contentType = res.headers.get("content-type") || "image/jpeg"
+      const headers: Record<string, string> = {
         "Content-Type": contentType,
         "Cache-Control": "public, max-age=31536000, immutable",
         "Access-Control-Allow-Origin": "*",
-      },
-    })
-  } catch {
-    return null
+      }
+      const contentLength = res.headers.get("content-length")
+      if (contentLength) {
+        headers["Content-Length"] = contentLength
+      }
+      return {
+        kind: "ok",
+        response: new Response(res.body, {
+          status: 200,
+          headers,
+        }),
+      }
+    } catch {
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 150))
+        continue
+      }
+      return { kind: "upstream_error" }
+    }
   }
+  return { kind: "upstream_error" }
 }
 
-// TMDB Image Proxy: streams any TMDB image with long-term Edge caching
+// TMDB Image Proxy: streams any TMDB image with long-term Edge/NVMe caching
 app.get("/api/v1/images/tmdb/:size/*", async (c) => {
   const size = c.req.param("size")
   const prefix = `/api/v1/images/tmdb/${size}`
@@ -332,8 +439,11 @@ app.get("/api/v1/images/tmdb/:size/*", async (c) => {
   }
 
   const tmdbUrl = `https://image.tmdb.org/t/p/${size}${imagePath}`
-  const streamed = await streamImageFromUrl(tmdbUrl)
-  if (streamed) return streamed
+  const outcome = await streamImageFromUrl(tmdbUrl)
+  if (outcome.kind === "ok") return outcome.response
+  if (outcome.kind === "upstream_error") {
+    return respondImageUpstreamError(c, "Image upstream temporarily unavailable")
+  }
   return respondImageNotFound(c, "Image not found")
 })
 
@@ -354,18 +464,22 @@ const handleLogoRequest = async (c: any) => {
   const isSmall = size === "small" || size === "w300" || size === "w185" || size === "w154"
   const targetLogoUrl = (url: string) => {
     if (!url) return url
+    const canonical = normalizeUpstreamImageUrl(url)
     if (isSmall) {
-      return url.replace("/original/", "/w300/").replace(/\/w\d+\//, "/w300/")
+      return canonical.replace("/original/", "/w300/").replace(/\/w\d+\//, "/w300/")
     }
-    return url
+    return canonical
   }
+
+  let sawUpstreamError = false
 
   // 1. Curated artwork override
   await fetchRemoteOverridesIfNeeded()
   const override = getOverride(paramId) || getOverride(rawId) || getOverride(id)
   if (override?.logoUrl) {
-    const streamed = await streamImageFromUrl(targetLogoUrl(override.logoUrl))
-    if (streamed) return streamed
+    const outcome = await streamImageFromUrl(targetLogoUrl(override.logoUrl))
+    if (outcome.kind === "ok") return outcome.response
+    if (outcome.kind === "upstream_error") sawUpstreamError = true
   }
 
   // 2. Memory / Details Cache
@@ -384,8 +498,9 @@ const handleLogoRequest = async (c: any) => {
   for (const key of cacheKeys) {
     const cached = getCached<MediaDetailsDto>(detailsCache, key)
     if (cached?.logo) {
-      const streamed = await streamImageFromUrl(targetLogoUrl(cached.logo))
-      if (streamed) return streamed
+      const outcome = await streamImageFromUrl(targetLogoUrl(cached.logo))
+      if (outcome.kind === "ok") return outcome.response
+      if (outcome.kind === "upstream_error") sawUpstreamError = true
     }
   }
 
@@ -401,8 +516,9 @@ const handleLogoRequest = async (c: any) => {
     try {
       const item = await fetchMethod()
       if (item?.logo) {
-        const streamed = await streamImageFromUrl(targetLogoUrl(item.logo))
-        if (streamed) return streamed
+        const outcome = await streamImageFromUrl(targetLogoUrl(item.logo))
+        if (outcome.kind === "ok") return outcome.response
+        if (outcome.kind === "upstream_error") sawUpstreamError = true
       }
     } catch {}
   }
@@ -419,14 +535,18 @@ const handleLogoRequest = async (c: any) => {
         try {
           const item = await fetchMethod()
           if (item?.logo) {
-            const streamed = await streamImageFromUrl(targetLogoUrl(item.logo))
-            if (streamed) return streamed
+            const outcome = await streamImageFromUrl(targetLogoUrl(item.logo))
+            if (outcome.kind === "ok") return outcome.response
+            if (outcome.kind === "upstream_error") sawUpstreamError = true
           }
         } catch {}
       }
     }
   } catch {}
 
+  if (sawUpstreamError) {
+    return respondImageUpstreamError(c, "Logo upstream temporarily unavailable")
+  }
   imageNotFoundCache.set(notFoundKey, true)
   return respondImageNotFound(c, "Logo not found")
 }
@@ -450,18 +570,22 @@ const handleTextlessPosterRequest = async (c: any) => {
 
   const targetPosterUrl = (url: string) => {
     if (!url) return url
-    if (url.includes("/t/p/")) {
-      return url.replace(/\/t\/p\/[^\/]+/, `/t/p/${size}`)
+    const canonical = normalizeUpstreamImageUrl(url)
+    if (canonical.includes("/t/p/")) {
+      return canonical.replace(/\/t\/p\/[^\/]+/, `/t/p/${size}`)
     }
-    return url
+    return canonical
   }
+
+  let sawUpstreamError = false
 
   // 1. Curated artwork override
   await fetchRemoteOverridesIfNeeded()
   const override = getOverride(paramId) || getOverride(rawId) || getOverride(id)
   if (override?.textlessPosterUrl) {
-    const streamed = await streamImageFromUrl(targetPosterUrl(override.textlessPosterUrl))
-    if (streamed) return streamed
+    const outcome = await streamImageFromUrl(targetPosterUrl(override.textlessPosterUrl))
+    if (outcome.kind === "ok") return outcome.response
+    if (outcome.kind === "upstream_error") sawUpstreamError = true
   }
 
   // 2. Memory / Details Cache
@@ -481,8 +605,9 @@ const handleTextlessPosterRequest = async (c: any) => {
     const cached = getCached<MediaDetailsDto>(detailsCache, key)
     const tp = cached?.textlessPoster || cached?.textlessPosterUrl
     if (tp) {
-      const streamed = await streamImageFromUrl(targetPosterUrl(tp))
-      if (streamed) return streamed
+      const outcome = await streamImageFromUrl(targetPosterUrl(tp))
+      if (outcome.kind === "ok") return outcome.response
+      if (outcome.kind === "upstream_error") sawUpstreamError = true
     }
   }
 
@@ -518,10 +643,14 @@ const handleTextlessPosterRequest = async (c: any) => {
   }
 
   if (foundUrl) {
-    const streamed = await streamImageFromUrl(targetPosterUrl(foundUrl))
-    if (streamed) return streamed
+    const outcome = await streamImageFromUrl(targetPosterUrl(foundUrl))
+    if (outcome.kind === "ok") return outcome.response
+    if (outcome.kind === "upstream_error") sawUpstreamError = true
   }
 
+  if (sawUpstreamError) {
+    return respondImageUpstreamError(c, "Poster upstream temporarily unavailable")
+  }
   imageNotFoundCache.set(notFoundKey, true)
   return respondImageNotFound(c, "Poster not found")
 }
@@ -537,17 +666,21 @@ app.get("/api/v1/images/backdrops/:id/:size", async (c) => {
   const notFoundKey = `backdrop:${id}`
   if (imageNotFoundCache.has(notFoundKey)) return respondImageNotFound(c, "Backdrop not found")
 
+  let sawUpstreamError = false
+
   const cached = getCached<MediaDetailsDto>(detailsCache, `movie:${id}`)
   if (cached?.backdrop) {
-    const streamed = await streamImageFromUrl(cached.backdrop)
-    if (streamed) return streamed
+    const outcome = await streamImageFromUrl(cached.backdrop)
+    if (outcome.kind === "ok") return outcome.response
+    if (outcome.kind === "upstream_error") sawUpstreamError = true
   }
 
   try {
     const movie = await tmdb.getMovieDetails(id)
     if (movie.backdrop) {
-      const streamed = await streamImageFromUrl(movie.backdrop)
-      if (streamed) return streamed
+      const outcome = await streamImageFromUrl(movie.backdrop)
+      if (outcome.kind === "ok") return outcome.response
+      if (outcome.kind === "upstream_error") sawUpstreamError = true
     }
   } catch {
     const tmdbId = await resolveTmdbIdByKp(id)
@@ -555,13 +688,17 @@ app.get("/api/v1/images/backdrops/:id/:size", async (c) => {
       try {
         const movie = await tmdb.getMovieDetails(tmdbId)
         if (movie.backdrop) {
-          const streamed = await streamImageFromUrl(movie.backdrop)
-          if (streamed) return streamed
+          const outcome = await streamImageFromUrl(movie.backdrop)
+          if (outcome.kind === "ok") return outcome.response
+          if (outcome.kind === "upstream_error") sawUpstreamError = true
         }
       } catch {}
     }
   }
 
+  if (sawUpstreamError) {
+    return respondImageUpstreamError(c, "Backdrop upstream temporarily unavailable")
+  }
   imageNotFoundCache.set(notFoundKey, true)
   return respondImageNotFound(c, "Backdrop not found")
 })

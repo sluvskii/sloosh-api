@@ -30,9 +30,9 @@ function limitForPath(path: string): { max: number; windowMs: number } {
   if (path.includes("/config/")) return { max: 10, windowMs: 60_000 } // legacy balancer token pool
   if (path.includes("/streams/")) return { max: 60, windowMs: 60_000 } // server-side Alloha proxy
   if (path.includes("/scrapers/")) return { max: 20, windowMs: 60_000 } // scraper payloads
-  if (path.startsWith("/api/v1/images/tmdb/")) return { max: 300, windowMs: 60_000 } // direct TMDB image proxy
-  if (path.startsWith("/api/v1/images/")) return { max: 60, windowMs: 60_000 } // dynamic logo/poster/backdrop lookup
-  return { max: 120, windowMs: 60_000 } // catalog & details
+  if (path.startsWith("/api/v1/images/tmdb/")) return { max: 1500, windowMs: 60_000 } // direct TMDB image proxy (fast catalog scroll)
+  if (path.startsWith("/api/v1/images/")) return { max: 400, windowMs: 60_000 } // dynamic logo/poster/backdrop lookup
+  return { max: 300, windowMs: 60_000 } // catalog & details
 }
 
 export async function rateLimitMiddleware(c: Context, next: Next): Promise<void | Response> {

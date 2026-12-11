@@ -21,6 +21,7 @@ const banStatusCache = new LRUCache<string, boolean>({
   max: 2000,
   ttl: 60 * 1000, // 60 seconds
 })
+const inFlightBanChecks = new Map<string, Promise<boolean>>()
 
 async function isUserBanned(uid: string, idToken: string): Promise<boolean> {
   // Skip live RTDB lookup in local mock/test environments with custom JWKS
@@ -29,20 +30,30 @@ async function isUserBanned(uid: string, idToken: string): Promise<boolean> {
   const cached = banStatusCache.get(uid)
   if (cached !== undefined) return cached
 
-  try {
-    const url = `https://${config.firebaseProjectId}-default-rtdb.firebaseio.com/users/${encodeURIComponent(uid)}/isBanned.json?auth=${encodeURIComponent(idToken)}`
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(1500),
-    })
-    if (!res.ok) return false
-    const text = (await res.text()).trim()
-    const banned = text === "true"
-    banStatusCache.set(uid, banned)
-    return banned
-  } catch {
-    return false
-  }
+  const existing = inFlightBanChecks.get(uid)
+  if (existing) return existing
+
+  const promise = (async () => {
+    try {
+      const url = `https://${config.firebaseProjectId}-default-rtdb.firebaseio.com/users/${encodeURIComponent(uid)}/isBanned.json?auth=${encodeURIComponent(idToken)}`
+      const res = await fetch(url, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(1500),
+      })
+      if (!res.ok) return false
+      const text = (await res.text()).trim()
+      const banned = text === "true"
+      banStatusCache.set(uid, banned)
+      return banned
+    } catch {
+      return false
+    } finally {
+      inFlightBanChecks.delete(uid)
+    }
+  })()
+
+  inFlightBanChecks.set(uid, promise)
+  return promise
 }
 
 /**
