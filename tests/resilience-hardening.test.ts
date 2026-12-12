@@ -540,6 +540,68 @@ describe("image proxy & ImageDiskCache: single-write dedup, mutable Cache-Contro
       await rm(tempDir, { recursive: true, force: true })
     }
   })
+
+  it("streams YouTube trailer thumbnails with zero disk writes, validates videoId/quality, and falls back maxresdefault -> hqdefault", async () => {
+    const fakeJpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+    let diskSetCalls = 0
+    let diskGetCalls = 0
+    setRuntimeAdapters({
+      imageCache: {
+        async get() {
+          diskGetCalls += 1
+          return null
+        },
+        async set() {
+          diskSetCalls += 1
+        },
+        async stats() {
+          return { enabled: true, files: 0, bytes: 0 }
+        },
+        async close() {},
+      },
+    })
+
+    const upstreamUrls: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      upstreamUrls.push(url)
+      if (url === "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg") {
+        return new Response("Not Found", { status: 404 })
+      }
+      if (url === "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg") {
+        return new Response(fakeJpg, {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg", "Content-Length": String(fakeJpg.byteLength) },
+        })
+      }
+      return new Response("Not Found", { status: 404 })
+    }) as typeof fetch
+
+    // 1. Invalid video ID & invalid quality rejected with 400 before touching upstream
+    const badId = await app.fetch(new Request("http://test/api/v1/images/yt/short/hqdefault.jpg"))
+    assert.equal(badId.status, 400)
+    const badQuality = await app.fetch(new Request("http://test/api/v1/images/yt/dQw4w9WgXcQ/evil.jpg"))
+    assert.equal(badQuality.status, 400)
+    assert.equal(upstreamUrls.length, 0)
+
+    // 2. maxresdefault 404 transparently falls back to hqdefault with zero disk cache writes
+    const fallbackRes = await app.fetch(new Request("http://test/api/v1/images/yt/dQw4w9WgXcQ/maxresdefault.jpg"))
+    assert.equal(fallbackRes.status, 200)
+    assert.equal(fallbackRes.headers.get("X-Image-Cache"), "PASS")
+    assert.equal(fallbackRes.headers.get("Cache-Control"), "public, max-age=604800, s-maxage=604800, stale-while-revalidate=2592000")
+    assert.equal((await fallbackRes.arrayBuffer()).byteLength, fakeJpg.byteLength)
+    assert.deepEqual(upstreamUrls, [
+      "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
+      "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+    ])
+
+    // 3. Default route without quality segment works & never touches NVMe disk cache
+    const defaultRes = await app.fetch(new Request("http://test/api/v1/images/yt/dQw4w9WgXcQ"))
+    assert.equal(defaultRes.status, 200)
+    assert.equal(defaultRes.headers.get("X-Image-Cache"), "PASS")
+    assert.equal(diskGetCalls, 0)
+    assert.equal(diskSetCalls, 0)
+  })
 })
 
 describe("mediaRouter & overrides: non-404 no cross-media poisoning, typed isolation, durable writes, non-mutating listCache", () => {

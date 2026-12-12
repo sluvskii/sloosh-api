@@ -289,6 +289,15 @@ const PROXY_TMDB_IMAGE_URL_RE = /\/api\/v1\/images\/tmdb\/(w45|w92|w154|w185|w30
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024 // 10 MB memory cap per image
 const IMMUTABLE_IMAGE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 const MUTABLE_IMAGE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=86400"
+const YT_THUMB_CACHE_CONTROL = "public, max-age=604800, s-maxage=604800, stale-while-revalidate=2592000"
+const VALID_YT_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
+const VALID_YT_THUMB_QUALITIES = new Set([
+  "default",
+  "mqdefault",
+  "hqdefault",
+  "sddefault",
+  "maxresdefault",
+])
 
 /**
  * Unwraps any internal proxy image URL (api.slooshapp.ru, api.sloosh.workers.dev,
@@ -446,11 +455,12 @@ type WebBodyInit = ConstructorParameters<typeof Response>[0]
 
 async function streamImageFromUrl(
   rawUrl: string,
-  options?: { cacheControl?: string },
+  options?: { cacheControl?: string; skipDiskCache?: boolean; upstreamHeaders?: Record<string, string> },
 ): Promise<StreamImageOutcome> {
   const url = normalizeUpstreamImageUrl(rawUrl)
   const cacheControl = options?.cacheControl ?? IMMUTABLE_IMAGE_CACHE_CONTROL
-  const diskCache = getRuntimeAdapters().imageCache
+  const upstreamHeaders = options?.upstreamHeaders ?? IMAGE_UPSTREAM_HEADERS
+  const diskCache = options?.skipDiskCache ? undefined : getRuntimeAdapters().imageCache
   if (diskCache) {
     const cached = await diskCache.get(url).catch(() => null)
     if (cached) {
@@ -490,13 +500,15 @@ async function streamImageFromUrl(
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const res = await fetch(url, {
-        headers: IMAGE_UPSTREAM_HEADERS,
+        headers: upstreamHeaders,
         signal: AbortSignal.timeout(6000),
       })
       if (res.status === 404 || res.status === 410) {
+        await res.body?.cancel().catch(() => {})
         return { kind: "not_found" }
       }
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
         if (attempt < maxAttempts && (res.status === 429 || res.status >= 500)) {
           await new Promise((r) => setTimeout(r, 150))
           continue
@@ -508,6 +520,9 @@ async function streamImageFromUrl(
         "Content-Type": contentType,
         "Cache-Control": cacheControl,
         "Access-Control-Allow-Origin": "*",
+      }
+      if (options?.skipDiskCache) {
+        headers["X-Image-Cache"] = "PASS"
       }
       const contentLength = res.headers.get("content-length")
       if (contentLength) {
@@ -553,6 +568,47 @@ app.get("/api/v1/images/tmdb/:size/*", async (c) => {
   }
   return respondImageNotFound(c, "Image not found")
 })
+
+// YouTube Trailer Thumbnail Pass-Through Proxy: streams directly without storing on VPS disk.
+const handleYouTubeThumbnailRequest = async (c: any) => {
+  const videoId = (c.req.param("videoId") || "").trim()
+  const rawFile = (c.req.param("file") || "hqdefault.jpg").trim()
+  const quality = rawFile.replace(/\.jpg$/i, "")
+
+  if (!VALID_YT_VIDEO_ID.test(videoId) || !VALID_YT_THUMB_QUALITIES.has(quality)) {
+    return c.text("Bad request", 400)
+  }
+
+  const ytHeaders = {
+    "User-Agent": IMAGE_UPSTREAM_HEADERS["User-Agent"],
+    "Accept": "image/jpeg,image/webp,image/*;q=0.8",
+  }
+
+  const primaryUrl = `https://i.ytimg.com/vi/${videoId}/${quality}.jpg`
+  let outcome = await streamImageFromUrl(primaryUrl, {
+    cacheControl: YT_THUMB_CACHE_CONTROL,
+    skipDiskCache: true,
+    upstreamHeaders: ytHeaders,
+  })
+
+  // Many trailers lack maxresdefault/sddefault; transparently fall back to hqdefault.
+  if (outcome.kind === "not_found" && (quality === "maxresdefault" || quality === "sddefault")) {
+    const fallbackUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
+    outcome = await streamImageFromUrl(fallbackUrl, {
+      cacheControl: YT_THUMB_CACHE_CONTROL,
+      skipDiskCache: true,
+      upstreamHeaders: ytHeaders,
+    })
+  }
+
+  if (outcome.kind === "ok") return outcome.response
+  if (outcome.kind === "upstream_error") {
+    return respondImageUpstreamError(c, "Image upstream temporarily unavailable")
+  }
+  return respondImageNotFound(c, "Thumbnail not found")
+}
+app.get("/api/v1/images/yt/:videoId", handleYouTubeThumbnailRequest)
+app.get("/api/v1/images/yt/:videoId/:file", handleYouTubeThumbnailRequest)
 
 function resolveValidatedImageSize(raw: string | undefined, kind: "logo" | "poster" | "backdrop"): string | null {
   if (!raw) {
