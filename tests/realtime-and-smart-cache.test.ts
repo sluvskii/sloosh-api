@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
+import { connect as netConnect } from "node:net"
 import { after, afterEach, beforeEach, describe, it } from "node:test"
 import { WebSocket } from "ws"
 import type { ImageDiskCacheAdapter, KvStoreAdapter } from "../src/services/runtimeAdapters"
@@ -218,6 +219,45 @@ describe("voiceover ranking & canonicalization", () => {
     assert.equal(batchBody.data.kp_555.topVoice, "Red Head Sound")
     assert.equal(batchBody.data.kp_999.totalVotes, 0)
   })
+
+  it("handles 15-way concurrent explicit votes on the same media without lost updates", async () => {
+    const { kv } = createMemoryKvStore()
+    setRuntimeAdapters({ kvStore: kv })
+
+    const tokens = await Promise.all(
+      Array.from({ length: 15 }, (_, idx) => tokenFor(`concurrent-user-${idx}`))
+    )
+
+    const responses = await Promise.all(
+      tokens.map((tok, idx) =>
+        app.request("/api/v1/voiceovers/vote", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mediaKey: "kp_concurrent_15",
+            voiceName: idx < 9 ? "Red Head Sound" : "HDRezka Studio",
+            mode: "explicit",
+          }),
+        })
+      )
+    )
+
+    for (const r of responses) {
+      assert.equal(r.status, 200)
+    }
+
+    const statsRes = await app.request("/api/v1/voiceovers/stats/kp_concurrent_15", {
+      headers: { Authorization: `Bearer ${tokens[0]}` },
+    })
+    assert.equal(statsRes.status, 200)
+    const statsBody = (await statsRes.json()) as any
+    assert.equal(statsBody.data.totalVotes, 15)
+    assert.equal(statsBody.data.topVoice, "Red Head Sound")
+    assert.equal(statsBody.data.ranking[0].voice, "Red Head Sound")
+    assert.equal(statsBody.data.ranking[0].votes, 9)
+    assert.equal(statsBody.data.ranking[1].voice, "HDRezka Studio")
+    assert.equal(statsBody.data.ranking[1].votes, 6)
+  })
 })
 
 describe("bounded cache prewarmer & internal trust", () => {
@@ -434,6 +474,77 @@ describe("bounded cache prewarmer & internal trust", () => {
     await prewarmer.runCycle()
     assert.equal(fetchedImages.length, 0)
     assert.equal(prewarmer.status().lastWarmedImages, 0)
+    await prewarmer.stop()
+  })
+
+  it("excludes unreleased future releaseDate items from swipe deck and preserves up to 280 items across pages", async () => {
+    const smallBatch = [
+      {
+        id: "movie_future_doom",
+        type: "movie",
+        title: "Мстители: Будущий релиз",
+        poster: "/api/v1/images/tmdb/w500/future.jpg",
+        year: 2029,
+        releaseDate: "2029-12-31",
+      },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `movie_small_${i}`,
+        type: "movie",
+        title: `Фильм ${i}`,
+        poster: `/api/v1/images/tmdb/w500/small_${i}.jpg`,
+        year: 2024,
+        releaseDate: "2024-05-01",
+      })),
+    ]
+
+    const futureOnlyPrewarmer = new CatalogPrewarmer({
+      appFetch: async () =>
+        new Response(JSON.stringify({ status: "success", data: { items: smallBatch } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      routeDelayMs: 0,
+      imageDelayMs: 0,
+      maxImagesPerCycle: 0,
+    })
+    await futureOnlyPrewarmer.runCycle()
+    assert.equal(futureOnlyPrewarmer.status().swipeDeckSize, 10)
+    const smallDeck = getWarmSwipeCandidates("all", 40)
+    assert.equal(smallDeck.length, 10)
+    assert.ok(!smallDeck.some((c) => c.id === "movie_future_doom"))
+    await futureOnlyPrewarmer.stop()
+
+    clearWarmSwipeCandidatesForTesting()
+    const releasedItems = Array.from({ length: 240 }, (_, i) => ({
+      id: `movie_rel_${i}`,
+      type: i % 3 === 0 ? "tv" : "movie",
+      title: `Вышедший фильм ${i}`,
+      poster: `/api/v1/images/tmdb/w500/rel_${i}.jpg`,
+      year: 2024,
+      releaseDate: "2024-05-01",
+    }))
+    let routeCall = 0
+    const prewarmer = new CatalogPrewarmer({
+      appFetch: async () => {
+        routeCall += 1
+        const batch =
+          routeCall === 1
+            ? releasedItems.slice(0, 120)
+            : routeCall === 2
+              ? releasedItems.slice(120)
+              : []
+        return new Response(
+          JSON.stringify({ status: "success", data: { items: batch } }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      },
+      routeDelayMs: 0,
+      imageDelayMs: 0,
+      maxImagesPerCycle: 0,
+    })
+
+    await prewarmer.runCycle()
+    assert.equal(prewarmer.status().swipeDeckSize, 240)
     await prewarmer.stop()
   })
 })
@@ -745,6 +856,199 @@ describe("websocket hub: auth, presence, messenger & watch party 2.0", () => {
       c.ws.close()
     } finally {
       await srv.cleanup()
+    }
+  })
+
+  it("preserves playback.seq & participants on host wp:create reconnect, collapses concurrent swipePartyId launches, and re-attaches on wp:swipe:reset", async () => {
+    const srv = await startTestWsServer()
+    try {
+      const tokenA = await tokenFor("alice")
+      const tokenB = await tokenFor("bob")
+
+      const a = await connectWs(srv.baseWsUrl, tokenA)
+      await a.queue.nextWhere((m) => m.type === "hello")
+      const b = await connectWs(srv.baseWsUrl, tokenB)
+      await b.queue.nextWhere((m) => m.type === "hello")
+
+      const swipePartyId = "wp_swipe_coll"
+      a.ws.send(
+        JSON.stringify({
+          type: "wp:swipe:create",
+          partyId: swipePartyId,
+          guestUid: "bob",
+          hostName: "Алиса",
+          category: "all",
+          deck: [
+            { id: "movie_500", mediaType: "movie", title: "Начало", year: 2010 },
+            { id: "movie_501", mediaType: "movie", title: "Интерстеллар", year: 2014 },
+          ],
+        })
+      )
+      await a.queue.nextWhere((m) => m.type === "wp:swipe:state" && m.partyId === swipePartyId)
+      b.ws.send(JSON.stringify({ type: "wp:swipe:join", partyId: swipePartyId }))
+      await b.queue.nextWhere((m) => m.type === "wp:swipe:state" && m.partyId === swipePartyId)
+
+      // Alice creates watch party from swipe room; Bob joins; Alice advances playback seq to 2
+      const firstWpId = "wp_first_room"
+      a.ws.send(
+        JSON.stringify({
+          type: "wp:create",
+          partyId: firstWpId,
+          swipePartyId,
+          guestUid: "bob",
+          hostName: "Алиса",
+          mediaId: "movie_500",
+          mediaType: "movie",
+          title: "Начало",
+          positionSec: 0,
+          isPlaying: true,
+        })
+      )
+      await a.queue.nextWhere((m) => m.type === "wp:state" && m.room?.partyId === firstWpId)
+      await b.queue.nextWhere((m) => m.type === "wp:invite" && m.partyId === firstWpId)
+
+      b.ws.send(JSON.stringify({ type: "wp:join", partyId: firstWpId, displayName: "Боб" }))
+      await b.queue.nextWhere((m) => m.type === "wp:state" && m.room?.partyId === firstWpId)
+
+      a.ws.send(
+        JSON.stringify({
+          type: "wp:sync",
+          partyId: firstWpId,
+          actionType: "seek",
+          isPlaying: true,
+          positionSec: 42.5,
+          playbackRate: 1.0,
+        })
+      )
+      await b.queue.nextWhere((m) => m.type === "wp:sync" && m.playback?.seq === 2)
+
+      // Bob concurrently tries wp:create with the same swipePartyId -> redirects to firstWpId instead of forking
+      b.ws.send(
+        JSON.stringify({
+          type: "wp:create",
+          partyId: "wp_second_fork",
+          swipePartyId,
+          guestUid: "alice",
+          hostName: "Боб",
+          mediaId: "movie_500",
+          mediaType: "movie",
+          title: "Начало",
+          positionSec: 0,
+          isPlaying: true,
+        })
+      )
+      const redirect = await b.queue.nextWhere((m) => m.type === "wp:swipe:launched" && m.swipePartyId === swipePartyId)
+      assert.equal(redirect.watchPartyId, firstWpId)
+
+      // Alice reconnects and re-sends wp:create(firstWpId) -> seq remains 2, bob stays in participantUids, NO duplicate wp:invite to Bob
+      a.ws.close()
+      const a2 = await connectWs(srv.baseWsUrl, tokenA)
+      await a2.queue.nextWhere((m) => m.type === "hello")
+      a2.ws.send(
+        JSON.stringify({
+          type: "wp:create",
+          partyId: firstWpId,
+          guestUid: "bob",
+          hostName: "Алиса",
+          mediaId: "movie_500",
+          mediaType: "movie",
+          title: "Начало",
+          positionSec: 0,
+          isPlaying: false,
+        })
+      )
+      const reconState = await a2.queue.nextWhere((m) => m.type === "wp:state" && m.room?.partyId === firstWpId)
+      assert.equal(reconState.room.playback.seq, 2)
+      assert.equal(reconState.room.playback.positionSec, 42.5)
+      assert.ok(reconState.room.participantUids.includes("bob"))
+
+      await assert.rejects(
+        () => b.queue.nextWhere((m) => m.type === "wp:invite" && m.partyId === firstWpId, 180),
+        /Timed out/
+      )
+
+      // Alice calls wp:swipe:reset while previously attached to firstWpId -> re-attaches and receives wp:swipe:state
+      a2.ws.send(JSON.stringify({ type: "wp:swipe:reset", partyId: swipePartyId, category: "movie" }))
+      const resetState = await a2.queue.nextWhere((m) => m.type === "wp:swipe:state" && m.partyId === swipePartyId)
+      assert.equal(resetState.swipe.category, "movie")
+      assert.deepEqual(resetState.swipe.votes, {})
+
+      a2.ws.close()
+      b.ws.close()
+    } finally {
+      await srv.cleanup()
+    }
+  })
+
+  it("supports auth:refresh and closes banned accounts on refresh + sends Content-Length on upgrade rejection", async () => {
+    const bannedUids = new Set<string>()
+    const { kv } = createMemoryKvStore()
+    setRuntimeAdapters({ kvStore: kv })
+
+    const hub = new SlooshWebSocketHub({
+      verifyToken: async (t, opts) => {
+        const res = await verifyFirebaseIdToken(t, { ...opts, checkBan: false })
+        if (res.ok && bannedUids.has(res.uid)) {
+          return { ok: false, status: 403, error: "Forbidden: Account suspended" }
+        }
+        return res
+      },
+      offlineGraceMs: 0,
+      heartbeatIntervalMs: 0,
+    })
+
+    const httpServer = createServer((_req, res) => {
+      res.statusCode = 404
+      res.end()
+    })
+    httpServer.on("upgrade", (req, socket, head) => {
+      void hub.handleUpgrade(req, socket, head)
+    })
+
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()))
+    const addr = httpServer.address() as any
+    const baseWsUrl = `ws://127.0.0.1:${addr.port}/ws`
+
+    try {
+      // Raw TCP HTTP/1.1 upgrade probe without token -> exact Content-Length & prompt EOF close
+      const rawResponse = await new Promise<string>((resolve, reject) => {
+        const sock = netConnect({ host: "127.0.0.1", port: addr.port }, () => {
+          sock.write(
+            `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${addr.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`
+          )
+        })
+        let buf = ""
+        sock.setTimeout(1500, () => reject(new Error("Raw upgrade probe timed out waiting for EOF")))
+        sock.on("data", (chunk) => {
+          buf += chunk.toString("utf8")
+        })
+        sock.on("end", () => resolve(buf))
+        sock.on("error", reject)
+      })
+      assert.match(rawResponse, /^HTTP\/1\.1 401 Unauthorized/)
+      assert.match(rawResponse, /Content-Length:\s*\d+/i)
+      assert.match(rawResponse, /Connection:\s*close/i)
+
+      // auth:refresh success then banned user kick (close code 4003)
+      const token1 = await tokenFor("alice-refresh")
+      const token2 = await tokenFor("alice-refresh")
+      const conn = await connectWs(baseWsUrl, token1)
+      await conn.queue.nextWhere((m) => m.type === "hello")
+
+      conn.ws.send(JSON.stringify({ type: "auth:refresh", token: token2 }))
+      const refreshed = await conn.queue.nextWhere((m) => m.type === "auth:refreshed")
+      assert.equal(typeof refreshed.serverNowMs, "number")
+
+      bannedUids.add("alice-refresh")
+      const closedPromise = new Promise<number>((resolve) => {
+        conn.ws.once("close", (code) => resolve(code))
+      })
+      conn.ws.send(JSON.stringify({ type: "auth:refresh", token: token2 }))
+      const closeCode = await closedPromise
+      assert.equal(closeCode, 4003)
+    } finally {
+      await hub.close()
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()))
     }
   })
 })

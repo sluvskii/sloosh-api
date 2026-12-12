@@ -338,9 +338,12 @@ export function decodeRtdbSafeKey(key: string): string {
 async function fetchRtdbTranslations(
   mediaKey: string,
   idToken?: string
-): Promise<Record<string, number> | null> {
-  if (!idToken || !isRtdbAvailable() || process.env.NODE_ENV === "test") {
-    return null
+): Promise<{ counts: Record<string, number> | null; ok: boolean }> {
+  if (!idToken || process.env.NODE_ENV === "test") {
+    return { counts: null, ok: true }
+  }
+  if (!isRtdbAvailable()) {
+    return { counts: null, ok: false }
   }
   try {
     const url = `https://${config.firebaseProjectId}-default-rtdb.firebaseio.com/media_stats/${encodeURIComponent(
@@ -352,11 +355,11 @@ async function fetchRtdbTranslations(
     })
     if (!res.ok) {
       recordRtdbFailure()
-      return null
+      return { counts: null, ok: false }
     }
     rtdbConsecutiveFailures = 0
     const parsed = (await res.json()) as Record<string, unknown> | null
-    if (!parsed || typeof parsed !== "object") return null
+    if (!parsed || typeof parsed !== "object") return { counts: null, ok: true }
     const counts: Record<string, number> = {}
     for (const [k, v] of Object.entries(parsed)) {
       const n = typeof v === "number" ? v : Number(v)
@@ -364,10 +367,10 @@ async function fetchRtdbTranslations(
         counts[k] = Math.floor(n)
       }
     }
-    return counts
+    return { counts, ok: true }
   } catch {
     recordRtdbFailure()
-    return null
+    return { counts: null, ok: false }
   }
 }
 
@@ -386,10 +389,11 @@ async function syncVoteCountToRtdb(
     const url = `https://${config.firebaseProjectId}-default-rtdb.firebaseio.com/media_stats/${encodeURIComponent(
       mediaKey
     )}/translations/${encodeURIComponent(safeKey)}.json?auth=${encodeURIComponent(idToken)}`
+    const clampedVotes = Math.max(0, Math.floor(votes))
     const res = await fetch(url, {
-      method: votes > 0 ? "PUT" : "DELETE",
+      method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: votes > 0 ? JSON.stringify(Math.max(0, Math.floor(votes))) : undefined,
+      body: JSON.stringify(clampedVotes),
       signal: AbortSignal.timeout(RTDB_TIMEOUT_MS),
     })
     if (!res.ok) {
@@ -435,10 +439,10 @@ async function loadMediaRecord(
       updatedAtMs: now,
     }
 
-    const rtdbCounts = await fetchRtdbTranslations(mediaKey, idToken)
-    if (rtdbCounts) {
+    const rtdbResult = await fetchRtdbTranslations(mediaKey, idToken)
+    if (rtdbResult.counts) {
       record.seededFromRtdb = true
-      for (const [rawVoiceKey, count] of Object.entries(rtdbCounts)) {
+      for (const [rawVoiceKey, count] of Object.entries(rtdbResult.counts)) {
         const voiceName = decodeRtdbSafeKey(rawVoiceKey)
         const canon = canonicalizeVoiceoverName(voiceName)
         if (!canon) continue
@@ -464,7 +468,8 @@ async function loadMediaRecord(
       }
     }
 
-    memoryStore.set(mediaKey, record)
+    // If RTDB seed failed transiently, cache empty placeholder only briefly (30s) instead of 30m
+    memoryStore.set(mediaKey, record, rtdbResult.ok ? undefined : { ttl: 30_000 })
     return record
   })().finally(() => {
     inFlightLoads.delete(mediaKey)

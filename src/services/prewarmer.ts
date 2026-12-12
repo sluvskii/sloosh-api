@@ -149,11 +149,19 @@ function captureSwipeCandidatesFromPayload(payloadJson: unknown): void {
       ? data.results
       : []
 
+  const todayIso = new Date().toISOString().slice(0, 10)
+
   for (const item of list) {
     if (!item || typeof item !== "object") continue
     const rawId = typeof item.id === "string" || typeof item.id === "number" ? String(item.id).trim() : ""
     const title = typeof item.title === "string" ? item.title.trim() : typeof item.name === "string" ? item.name.trim() : ""
     if (!rawId || !title) continue
+
+    // Skip unreleased future announcements (e.g. theatrical pre-release entries) that have no playable streams yet
+    const releaseDate = typeof item.releaseDate === "string" ? item.releaseDate.trim() : ""
+    if (/^\d{4}-\d{2}-\d{2}$/.test(releaseDate) && releaseDate > todayIso) {
+      continue
+    }
 
     const rawType = String(item.type || "").toLowerCase()
     const mediaType: "movie" | "tv" =
@@ -185,7 +193,7 @@ function captureSwipeCandidatesFromPayload(payloadJson: unknown): void {
 
     if (warmSwipeCandidates.has(canonicalId)) {
       warmSwipeCandidates.delete(canonicalId)
-    } else if (warmSwipeCandidates.size >= 160) {
+    } else if (warmSwipeCandidates.size >= 280) {
       const oldest = warmSwipeCandidates.keys().next().value
       if (oldest) warmSwipeCandidates.delete(oldest)
     }

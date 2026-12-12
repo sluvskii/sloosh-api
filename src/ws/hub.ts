@@ -94,14 +94,22 @@ function rejectUpgrade(socket: Duplex, statusCode: 401 | 403 | 404 | 429 | 503, 
           : statusCode === 503
             ? "Service Unavailable"
             : "Not Found"
+  const body = Buffer.from(message, "utf8")
   try {
-    socket.write(
-      `HTTP/1.1 ${statusCode} ${reason}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${message}`
+    socket.end(
+      `HTTP/1.1 ${statusCode} ${reason}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.byteLength}\r\n\r\n${message}`
     )
+    const destroyTimer = setTimeout(() => {
+      if (!socket.destroyed) socket.destroy()
+    }, 250)
+    destroyTimer.unref?.()
   } catch {
-    // Ignore write failure on closing socket
+    try {
+      socket.destroy()
+    } catch {
+      // Ignore
+    }
   }
-  socket.destroy()
 }
 
 export class SlooshWebSocketHub {
@@ -123,6 +131,7 @@ export class SlooshWebSocketHub {
   private readonly channelSubscribers = new Map<string, Set<SocketState>>()
   private readonly watchPartySockets = new Map<string, Set<SocketState>>()
   private readonly watchPartyRooms = new Map<string, WatchPartyRoomState>()
+  private readonly inFlightRoomLoads = new Map<string, Promise<WatchPartyRoomState | null>>()
   private readonly presenceMemory = new LRUCache<string, PresenceStatusPayload>({ max: 5000 })
   private readonly channelOwnerCache = new LRUCache<string, string>({ max: 2000, ttl: 60_000 })
   private readonly offlineTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -249,12 +258,14 @@ export class SlooshWebSocketHub {
 
     // Cancel any pending offline grace transition (e.g. Wi-Fi <-> cellular handoff)
     const pendingOffline = this.offlineTimers.get(uid)
+    let hadPendingOffline = false
     if (pendingOffline) {
       clearTimeout(pendingOffline)
       this.offlineTimers.delete(uid)
+      hadPendingOffline = true
     }
 
-    void this.setPresence(uid, true, now, wasOffline)
+    void this.setPresence(uid, true, now, wasOffline && !hadPendingOffline)
 
     this.sendJson(client, {
       type: "hello",
@@ -490,15 +501,28 @@ export class SlooshWebSocketHub {
     const inMem = this.watchPartyRooms.get(partyId)
     if (inMem) return inMem
 
+    const inFlight = this.inFlightRoomLoads.get(partyId)
+    if (inFlight) return inFlight
+
     const kv = getRuntimeAdapters().kvStore
     if (!kv) return null
 
-    const stored = await kv.getJson<WatchPartyRoomState>(`wp:room:v1:${partyId}`).catch(() => null)
-    if (stored && stored.status !== "closed") {
-      this.watchPartyRooms.set(partyId, stored)
-      return stored
-    }
-    return null
+    const promise = (async (): Promise<WatchPartyRoomState | null> => {
+      const stored = await kv.getJson<WatchPartyRoomState>(`wp:room:v1:${partyId}`).catch(() => null)
+      if (stored && stored.status !== "closed") {
+        // Re-check in case another writer created it while KV load was in flight
+        const concurrent = this.watchPartyRooms.get(partyId)
+        if (concurrent) return concurrent
+        this.watchPartyRooms.set(partyId, stored)
+        return stored
+      }
+      return null
+    })().finally(() => {
+      this.inFlightRoomLoads.delete(partyId)
+    })
+
+    this.inFlightRoomLoads.set(partyId, promise)
+    return promise
   }
 
   private async saveWatchPartyRoom(room: WatchPartyRoomState): Promise<void> {
@@ -603,6 +627,31 @@ export class SlooshWebSocketHub {
           serverNowMs: Date.now(),
         })
         void this.refreshPresenceHeartbeat(client.uid)
+        return
+      }
+
+      case "auth:refresh": {
+        const nextToken = typeof msg.token === "string" ? msg.token.trim() : ""
+        if (!nextToken) return
+        const verified = await this.verifyToken(nextToken, { checkBan: true })
+        if (!verified.ok) {
+          if (verified.status === 403) {
+            this.detachClient(client)
+            try {
+              client.ws.close(4003, "Account suspended")
+            } catch {
+              client.ws.terminate()
+            }
+          }
+          return
+        }
+        if (verified.uid !== client.uid) {
+          this.sendJson(client, { type: "error", code: "forbidden_auth", message: "UID mismatch" })
+          return
+        }
+        client.idToken = nextToken
+        client.isAdmin = verified.isAdmin
+        this.sendJson(client, { type: "auth:refreshed", serverNowMs: Date.now() })
         return
       }
 
@@ -824,50 +873,98 @@ export class SlooshWebSocketHub {
           return
         }
 
-        if (client.watchPartyId && client.watchPartyId !== partyId) {
-          await this.removeSocketFromWatchParty(client, client.watchPartyId, false)
-        }
-
         const now = Date.now()
         const guestUid = sanitizeSafeId(msg.guestUid, 128)
         const swipePartyId = sanitizeSafeId(msg.swipePartyId, 96)
         const hostName = sanitizeShortString(msg.hostName, 80) || "Участник"
-        const allowedUids = guestUid && guestUid !== client.uid ? [client.uid, guestUid] : [client.uid]
 
-        const room: WatchPartyRoomState = {
-          partyId,
-          hostUid: client.uid,
-          hostName,
-          allowedUids,
-          participantUids: [client.uid],
-          mediaId,
-          mediaType: msg.mediaType === "tv" ? "tv" : "movie",
-          title,
-          posterUrl:
-            typeof msg.posterUrl === "string" && msg.posterUrl.startsWith("http")
-              ? msg.posterUrl.slice(0, 500)
-              : undefined,
-          season: typeof msg.season === "number" ? msg.season : undefined,
-          episode: typeof msg.episode === "number" ? msg.episode : undefined,
-          translationName: sanitizeShortString(msg.translationName, 96),
-          streamSource: msg.streamSource === "source2" ? "source2" : "source1",
-          status: "active",
-          createdAtMs: now,
-          updatedAtMs: now,
-          playback: {
-            isPlaying: Boolean(msg.isPlaying),
-            positionSec: typeof msg.positionSec === "number" && Number.isFinite(msg.positionSec) ? Math.max(0, msg.positionSec) : 0,
-            playbackRate:
-              typeof msg.playbackRate === "number" && msg.playbackRate >= 0.25 && msg.playbackRate <= 4
-                ? msg.playbackRate
-                : 1.0,
-            actionType: "create",
-            updatedByUid: client.uid,
-            updatedByName: hostName,
-            updatedAtMs: now,
-            seq: 1,
-          },
+        // If launching from a Swipe Room that already launched an active Watch Party, join/redirect cleanly instead of forking
+        if (swipePartyId && (!existing || existing.status !== "active")) {
+          const swipeRoom = await this.loadWatchPartyRoom(swipePartyId)
+          const priorLaunchedId = swipeRoom?.swipe?.launchedPartyId
+          if (
+            swipeRoom &&
+            swipeRoom.status === "active" &&
+            priorLaunchedId &&
+            priorLaunchedId !== partyId &&
+            (swipeRoom.hostUid === client.uid || swipeRoom.allowedUids.includes(client.uid))
+          ) {
+            const activeLaunched = await this.loadWatchPartyRoom(priorLaunchedId)
+            if (activeLaunched && activeLaunched.status === "active") {
+              this.sendJson(client, {
+                type: "wp:swipe:launched",
+                swipePartyId,
+                watchPartyId: activeLaunched.partyId,
+                launchedByUid: activeLaunched.hostUid,
+                serverNowMs: now,
+              })
+              return
+            }
+          }
         }
+
+        if (client.watchPartyId && client.watchPartyId !== partyId) {
+          await this.removeSocketFromWatchParty(client, client.watchPartyId, false)
+        }
+
+        const isReconnectingExisting = Boolean(
+          existing && existing.status === "active" && existing.hostUid === client.uid
+        )
+
+        const mergedAllowed = new Set<string>(existing?.allowedUids ?? [])
+        mergedAllowed.add(client.uid)
+        if (guestUid && guestUid !== client.uid) {
+          mergedAllowed.add(guestUid)
+        }
+        const mergedParticipants = new Set<string>(existing?.participantUids ?? [])
+        mergedParticipants.add(client.uid)
+
+        const room: WatchPartyRoomState = isReconnectingExisting && existing
+          ? {
+              ...existing,
+              hostName: hostName || existing.hostName,
+              allowedUids: Array.from(mergedAllowed),
+              participantUids: Array.from(mergedParticipants),
+              updatedAtMs: now,
+              playback: {
+                ...existing.playback,
+                seq: Math.max(existing.playback.seq, 1),
+              },
+            }
+          : {
+              partyId,
+              hostUid: client.uid,
+              hostName,
+              allowedUids: Array.from(mergedAllowed),
+              participantUids: [client.uid],
+              mediaId,
+              mediaType: msg.mediaType === "tv" ? "tv" : "movie",
+              title,
+              posterUrl:
+                typeof msg.posterUrl === "string" && msg.posterUrl.startsWith("http")
+                  ? msg.posterUrl.slice(0, 500)
+                  : undefined,
+              season: typeof msg.season === "number" ? msg.season : undefined,
+              episode: typeof msg.episode === "number" ? msg.episode : undefined,
+              translationName: sanitizeShortString(msg.translationName, 96),
+              streamSource: msg.streamSource === "source2" ? "source2" : "source1",
+              status: "active",
+              createdAtMs: now,
+              updatedAtMs: now,
+              playback: {
+                isPlaying: Boolean(msg.isPlaying),
+                positionSec: typeof msg.positionSec === "number" && Number.isFinite(msg.positionSec) ? Math.max(0, msg.positionSec) : 0,
+                playbackRate:
+                  typeof msg.playbackRate === "number" && msg.playbackRate >= 0.25 && msg.playbackRate <= 4
+                    ? msg.playbackRate
+                    : 1.0,
+                actionType: "create",
+                updatedByUid: client.uid,
+                updatedByName: hostName,
+                updatedAtMs: now,
+                seq: 1,
+              },
+            }
 
         await this.saveWatchPartyRoom(room)
         client.watchPartyId = partyId
@@ -884,7 +981,7 @@ export class SlooshWebSocketHub {
           serverNowMs: now,
         })
 
-        if (swipePartyId) {
+        if (swipePartyId && !isReconnectingExisting) {
           const swipeRoom = await this.loadWatchPartyRoom(swipePartyId)
           if (
             swipeRoom &&
@@ -909,7 +1006,7 @@ export class SlooshWebSocketHub {
           }
         }
 
-        if (guestUid && guestUid !== client.uid) {
+        if (!isReconnectingExisting && guestUid && guestUid !== client.uid) {
           this.sendToUid(guestUid, {
             type: "wp:invite",
             partyId,
@@ -1294,6 +1391,7 @@ export class SlooshWebSocketHub {
         const room = await this.loadWatchPartyRoom(partyId)
         if (!room || room.status === "closed" || !room.swipe) return
         if (!room.allowedUids.includes(client.uid) && room.hostUid !== client.uid) return
+        if (room.swipe.status !== "voting") return
 
         const card = room.swipe.deck.find((item) => item.id === mediaId)
         if (!card) return
@@ -1353,6 +1451,20 @@ export class SlooshWebSocketHub {
         const room = await this.loadWatchPartyRoom(partyId)
         if (!room || room.status === "closed" || !room.swipe) return
         if (!room.allowedUids.includes(client.uid) && room.hostUid !== client.uid) return
+
+        if (client.watchPartyId && client.watchPartyId !== partyId) {
+          await this.removeSocketFromWatchParty(client, client.watchPartyId, false)
+        }
+        client.watchPartyId = partyId
+        let socks = this.watchPartySockets.get(partyId)
+        if (!socks) {
+          socks = new Set()
+          this.watchPartySockets.set(partyId, socks)
+        }
+        socks.add(client)
+        if (!room.participantUids.includes(client.uid)) {
+          room.participantUids.push(client.uid)
+        }
 
         const category =
           msg.category === "movie" || msg.category === "tv" || msg.category === "anime"

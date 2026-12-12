@@ -61,6 +61,7 @@ export interface WatchPartyRoomState {
 
 export type WsInboundMessage =
   | { type: "ping"; clientTsMs?: number }
+  | { type: "auth:refresh"; token: string }
   | { type: "presence:subscribe"; uids: string[] }
   | { type: "presence:query"; uids: string[] }
   | { type: "chat:typing"; chatId: string; peerUid: string; isTyping: boolean }
