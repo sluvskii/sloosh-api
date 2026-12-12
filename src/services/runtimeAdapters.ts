@@ -12,6 +12,25 @@ export interface CachedHttpEntry {
   storedAt: number
   freshUntil: number
   staleUntil: number
+  etag?: string
+  headers?: Record<string, string>
+}
+
+export const INTERNAL_REVALIDATE_HEADER = "x-sloosh-internal-revalidate"
+const INTERNAL_REVALIDATE_SECRET =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? `${crypto.randomUUID()}-${crypto.randomUUID()}`
+    : `${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+
+export function getInternalRevalidateHeaderValue(): string {
+  return INTERNAL_REVALIDATE_SECRET
+}
+
+export function isTrustedInternalRevalidation(
+  headerLookup: (name: string) => string | undefined
+): boolean {
+  const token = headerLookup(INTERNAL_REVALIDATE_HEADER)
+  return Boolean(token) && token === INTERNAL_REVALIDATE_SECRET
 }
 
 export interface ResponseCacheAdapter {
@@ -115,29 +134,61 @@ function isEmptyCatalogJson(bodyText: string): boolean {
 
 export function resolveResponseCachePolicy(path: string, bodyText: string): ResponseCachePolicy | null {
   if (!isPathCacheable(path)) return null
+  const normalized = path.replace(/^\/api\/v\d+/i, "") || "/"
 
-  if (path.includes("/search/suggestions")) {
+  if (normalized.startsWith("/search/suggestions") || normalized.startsWith("/suggestions")) {
     if (isEmptyCatalogJson(bodyText)) {
       return { freshSec: 45, staleSec: 60 }
     }
     return { freshSec: 600, staleSec: 3600 }
   }
 
-  if (path.includes("/search") || path.includes("/discover")) {
+  if (normalized.startsWith("/search") || normalized.startsWith("/discover")) {
     if (isEmptyCatalogJson(bodyText)) {
       return { freshSec: 45, staleSec: 60 }
     }
     return { freshSec: 300, staleSec: 3600 }
   }
 
-  if (path.includes("/person/") || path.includes("/collection/")) {
+  // Catalog lists (including /tv/popular, /tv/top-rated, /media/:type/:id/related/studio)
+  // MUST be checked BEFORE the /tv/ and /media/ details branch so they get catalog TTLs
+  // and the 45s empty-catalog guard.
+  if (
+    normalized === "/tv/popular" ||
+    normalized === "/tv/top-rated" ||
+    normalized === "/movies/popular" ||
+    normalized === "/movies/top-rated" ||
+    normalized.startsWith("/popular") ||
+    normalized.startsWith("/top") ||
+    normalized.startsWith("/trending") ||
+    normalized.startsWith("/cartoons") ||
+    normalized.startsWith("/anime") ||
+    normalized.startsWith("/categories") ||
+    normalized.includes("/related/")
+  ) {
+    if (isEmptyCatalogJson(bodyText)) {
+      return { freshSec: 45, staleSec: 60 }
+    }
+    return { freshSec: 600, staleSec: 86_400 } // 10m fresh, 24h stale
+  }
+
+  if (normalized.startsWith("/person/") || normalized.startsWith("/collection/")) {
+    if (normalized.startsWith("/collection/") && isEmptyCatalogJson(bodyText)) {
+      return { freshSec: 45, staleSec: 60 }
+    }
     return { freshSec: 14_400, staleSec: 604_800 } // 4h fresh, 7d stale
   }
 
-  if (path.includes("/movie/") || path.includes("/tv/") || path.includes("/media/")) {
+  if (
+    normalized.startsWith("/movie/") ||
+    normalized.startsWith("/tv/") ||
+    normalized.startsWith("/media/")
+  ) {
     return { freshSec: 7_200, staleSec: 604_800 } // 2h fresh, 7d stale
   }
 
-  // Catalog lists (popular, top, trending, cartoons, anime, categories, etc.)
-  return { freshSec: 600, staleSec: 86_400 } // 10m fresh, 24h stale
+  if (isEmptyCatalogJson(bodyText)) {
+    return { freshSec: 45, staleSec: 60 }
+  }
+  return { freshSec: 600, staleSec: 86_400 }
 }

@@ -1,5 +1,6 @@
 import { LRUCache } from "lru-cache"
 import { config } from "../config"
+import { estimateObjectBytes } from "./cache"
 
 interface AllohaData {
   id_kp?: number
@@ -111,13 +112,19 @@ function isTokenFailure(httpStatus: number, json: any): boolean {
 
 async function queryAlloha(
   params: Record<string, string | number | undefined>,
-  timeoutMs: number = 2200
+  timeoutMs: number = 2200,
+  deadlineAt?: number,
 ): Promise<QueryResult> {
   const candidates = tokenPool.getCandidates()
   if (candidates.length === 0) return { response: null, usedToken: null }
   const clampedTimeoutMs = Math.max(300, Math.min(timeoutMs, 4000))
+  // Bound total wall time across ALL candidate tokens so a slow/down upstream never loops N × timeoutMs.
+  const effectiveDeadline = deadlineAt ?? Date.now() + Math.min(clampedTimeoutMs * 2, 4500)
 
   for (const token of candidates) {
+    const remaining = effectiveDeadline - Date.now()
+    if (remaining < 250) break
+
     const searchParams = new URLSearchParams()
     searchParams.set("token", token)
     for (const [key, val] of Object.entries(params)) {
@@ -130,7 +137,7 @@ async function queryAlloha(
       const url = `${config.alloha.baseUrl}/?${searchParams.toString()}`
       const res = await fetch(url, {
         headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(clampedTimeoutMs),
+        signal: AbortSignal.timeout(Math.min(clampedTimeoutMs, remaining)),
       })
 
       if (!res.ok) {
@@ -156,7 +163,12 @@ async function queryAlloha(
 
       // "not movie" or empty: title not found on Alloha. Do NOT query other tokens.
       return { response: null, usedToken: token }
-    } catch {
+    } catch (err: any) {
+      // Upstream timeout / abort indicates host slowness, NOT a revoked token; fail fast instead
+      // of poisoning every token in the pool and looping across all remaining candidates.
+      if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+        return { response: null, usedToken: null }
+      }
       tokenPool.markFailed(token)
       continue
     }
@@ -166,17 +178,19 @@ async function queryAlloha(
 }
 
 export const allohaResolutionCache = new LRUCache<string, { kpId: number | null; imdbId: string | null; iframeUrl: string | null }>({
-  max: 3000,
+  max: 2000,
   ttl: 1000 * 60 * 60 * 24, // 24 hours
 })
 
 export const kpToTmdbCache = new LRUCache<number, { tmdbId: number | null; isTv: boolean }>({
-  max: 3000,
+  max: 2000,
   ttl: 1000 * 60 * 60 * 24, // 24 hours
 })
 
 export const allohaCatalogCache = new LRUCache<string, { status: "success"; data: Record<string, unknown> } | { status: "not_found" }>({
-  max: 2000,
+  max: 1000,
+  maxSize: 16 * 1024 * 1024, // 16 MB cap
+  sizeCalculation: (v) => Math.max(128, estimateObjectBytes(v)),
   ttl: 1000 * 60 * 15, // 15 minutes
 })
 
@@ -256,6 +270,7 @@ export async function resolveAlloha(
   kpId: number | null
   imdbId: string | null
   iframeUrl: string | null
+  degraded?: boolean
 }> {
   const cacheKey = `${tmdbId}:${options?.kpId ?? ""}:${options?.imdbId ?? ""}:${options?.title ?? ""}:${options?.year ?? ""}:${options?.isTv ?? ""}`
   const cached = allohaResolutionCache.get(cacheKey)
@@ -289,7 +304,7 @@ export async function resolveAlloha(
           timedOutBeforeCompletion = true
           return { response: null, usedToken: null }
         }
-        const q = await queryAlloha(params, Math.min(remaining, 1500))
+        const q = await queryAlloha(params, Math.min(remaining, 1500), deadlineAt)
         if (q.usedToken) {
           sawHealthyResponse = true
         } else {
@@ -345,13 +360,15 @@ export async function resolveAlloha(
 
       const res = result.response
       if (!res?.data) {
+        const degraded = !sawHealthyResponse || timedOutBeforeCompletion
         const emptyResult = { kpId: null, imdbId: null, iframeUrl: null }
         // Only negative-cache when Alloha actually responded cleanly ("not found"),
-        // never when upstream timed out transiently.
-        if (sawHealthyResponse && !timedOutBeforeCompletion) {
+        // never when upstream failed or timed out transiently.
+        if (!degraded) {
           allohaResolutionCache.set(cacheKey, emptyResult, { ttl: 1000 * 60 * 60 * 2 })
+          return emptyResult
         }
-        return emptyResult
+        return { ...emptyResult, degraded: true }
       }
 
       const kpId = res.data.id_kp ?? null

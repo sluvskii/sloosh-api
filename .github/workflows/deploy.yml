@@ -61,22 +61,51 @@ jobs:
             -e "ssh -i ~/.ssh/id_deploy" \
             ./ "${VPS_USER}@${VPS_HOST}:/opt/sloosh/app/"
 
-          # Tag current working image for rollback, build new image, swap & verify /health
+          # Tag current working image for rollback, validate Caddyfile, build new image, swap & verify /health
           ssh -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" 'bash -s' <<'EOF'
             set -euo pipefail
             cd /opt/sloosh/app/deploy
+
+            # Always validate the newly synced host Caddyfile directly (immune to stale container bind-mount inodes)
+            docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine \
+              caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+            # Apply validated host Caddyfile to running Caddy before recreating api (activates lb_try_duration across swap)
+            if docker ps --format '{{.Names}}' | grep -qx sloosh-caddy; then
+              docker exec -i sloosh-caddy sh -c \
+                'cat > /tmp/Caddyfile.reload && caddy reload --config /tmp/Caddyfile.reload --adapter caddyfile; rc=$?; rm -f /tmp/Caddyfile.reload; exit $rc' \
+                < ./Caddyfile
+            fi
+
+            # Apply network/kernel sysctl & MSS tuning cleanly if changed (non-destructive, root/NOPASSWD only)
+            if [ -f ./tune-network.sh ]; then
+              if [ "$(id -u)" -eq 0 ]; then
+                if ! cmp -s ./tune-network.sh /usr/local/sbin/sloosh-net-tune.sh 2>/dev/null; then
+                  install -m 755 ./tune-network.sh /usr/local/sbin/sloosh-net-tune.sh
+                fi
+                bash ./tune-network.sh
+              elif sudo -n true 2>/dev/null; then
+                if ! cmp -s ./tune-network.sh /usr/local/sbin/sloosh-net-tune.sh 2>/dev/null; then
+                  sudo -n install -m 755 ./tune-network.sh /usr/local/sbin/sloosh-net-tune.sh || true
+                fi
+                sudo -n bash ./tune-network.sh || true
+              fi
+            fi
+
             if docker image inspect sloosh-api:latest >/dev/null 2>&1; then
               docker tag sloosh-api:latest sloosh-api:previous
             fi
             docker compose build api
+            docker compose up -d redis
             docker compose up -d --no-deps --force-recreate api
-            docker compose up -d caddy redis
-            docker exec sloosh-caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile || true
 
             for i in $(seq 1 20); do
               if docker exec sloosh-api wget -q -O - http://127.0.0.1:3000/health | grep -q '"status":"ok"'; then
                 echo "Healthcheck passed!"
+                # Apply any compose-level Caddy changes only after api is verified healthy (keeps rollback reachable)
+                docker compose up -d caddy
                 docker image prune -f >/dev/null 2>&1 || true
+                docker builder prune -f -a --max-used-space=500MB >/dev/null 2>&1 || docker builder prune -f -a --filter "until=168h" >/dev/null 2>&1 || true
                 exit 0
               fi
               sleep 1

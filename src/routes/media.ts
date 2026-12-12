@@ -1,32 +1,57 @@
 import { Hono } from "hono"
-import { tmdb } from "../services/tmdb"
+import { tmdb, TmdbHttpError, clearTmdbSubrequestCache } from "../services/tmdb"
 import { resolveAlloha, resolveTmdbInfoByKp } from "../services/alloha"
 import { listCache, detailsCache, imageNotFoundCache, getCached, setCached } from "../services/cache"
 import { clearSearchCaches } from "../search/cache"
+import { SHORT_CACHE_TTL_CONTEXT_KEY } from "../middleware/responseCache"
 import type { MediaDetailsDto, MediaResponse } from "../types/models"
 import {
-  applyOverridesToDetails,
-  applyOverridesToMedia,
-  applyOverridesToMediaResponse,
+  applyOverridesToMediaResponseCopy,
+  cloneDetailsWithOverrides,
   getAllOverrides,
+  getOverride,
   saveOverride,
   deleteOverride,
   fetchRemoteOverridesIfNeeded,
   type MediaArtworkOverrideDto,
 } from "../services/overrides"
 
-export const mediaRouter = new Hono()
+export const mediaRouter = new Hono<{
+  Variables: {
+    authToken?: string
+    authUser?: unknown
+    shortCacheTtlSec?: number
+  }
+}>()
 
 function parsePage(c: any): number {
   return Math.min(Math.max(1, parseInt(c.req.query("page") || "1", 10) || 1), 500)
 }
 
+function isTmdbNotFound(err: unknown): boolean {
+  return err instanceof TmdbHttpError && err.status === 404
+}
+
+function parseFiniteFocus(val: unknown): number | undefined {
+  if (val === undefined || val === null || val === "") return undefined
+  const num = Number(val)
+  if (!Number.isFinite(num)) return undefined
+  return Math.min(1, Math.max(0, num))
+}
+
 function handleRouteError(c: any, err: any, defaultMessage: string) {
-  const isNotFound = err?.status === 404 || err?.message?.includes("404") || err?.message?.toLowerCase().includes("not found")
-  if (isNotFound) {
+  if (isTmdbNotFound(err)) {
     return c.json({ status: "error", message: "Медиа или ресурс не найден" }, 404)
   }
-  return c.json({ status: "error", message: err?.message || defaultMessage }, 500)
+  const aborted = err?.name === "AbortError" || err?.name === "TimeoutError"
+  if (aborted) {
+    return c.json({ status: "error", message: "Каталог не ответил вовремя. Повторите запрос." }, 504)
+  }
+  if (err instanceof TmdbHttpError) {
+    return c.json({ status: "error", message: "Каталог временно недоступен. Повторите запрос." }, 502)
+  }
+  console.error("[MediaRoute] Unexpected error:", err)
+  return c.json({ status: "error", message: defaultMessage }, 500)
 }
 
 // GET /api/v1/popular, /api/v1/movies/popular, /api/v1/tv/popular
@@ -39,18 +64,16 @@ const handlePopular = (defaultType: "movie" | "tv" = "movie") => async (c: any) 
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(cached)
-    return c.json({ status: "success", data: cached })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
   }
 
   try {
     const results = await tmdb.getPopular(type, page)
     setCached(listCache, cacheKey, results)
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(results)
-    return c.json({ status: "success", data: results })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(results) })
   } catch (err: any) {
-    return c.json({ status: "error", message: err.message }, 500)
+    return handleRouteError(c, err, "Каталог временно недоступен")
   }
 }
 mediaRouter.get("/popular", handlePopular("movie"))
@@ -67,18 +90,16 @@ const handleTopRated = (defaultType: "movie" | "tv") => async (c: any) => {
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(cached)
-    return c.json({ status: "success", data: cached })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
   }
 
   try {
     const results = await tmdb.getTopRated(type, page)
     setCached(listCache, cacheKey, results)
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(results)
-    return c.json({ status: "success", data: results })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(results) })
   } catch (err: any) {
-    return c.json({ status: "error", message: err.message }, 500)
+    return handleRouteError(c, err, "Каталог временно недоступен")
   }
 }
 mediaRouter.get("/top", handleTopRated("movie"))
@@ -94,18 +115,16 @@ mediaRouter.get("/trending", async (c) => {
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(cached)
-    return c.json({ status: "success", data: cached })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
   }
 
   try {
     const results = await tmdb.getTrending("all", window, page)
     setCached(listCache, cacheKey, results)
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(results)
-    return c.json({ status: "success", data: results })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(results) })
   } catch (err: any) {
-    return c.json({ status: "error", message: err.message }, 500)
+    return handleRouteError(c, err, "Каталог временно недоступен")
   }
 })
 
@@ -117,18 +136,16 @@ mediaRouter.get("/cartoons", async (c) => {
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(cached)
-    return c.json({ status: "success", data: cached })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
   }
 
   try {
     const results = await tmdb.getCartoons(page)
     setCached(listCache, cacheKey, results)
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(results)
-    return c.json({ status: "success", data: results })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(results) })
   } catch (err: any) {
-    return c.json({ status: "error", message: err.message }, 500)
+    return handleRouteError(c, err, "Каталог временно недоступен")
   }
 })
 
@@ -141,18 +158,16 @@ mediaRouter.get("/anime", async (c) => {
   const cached = getCached<MediaResponse>(listCache, cacheKey)
   if (cached) {
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(cached)
-    return c.json({ status: "success", data: cached })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
   }
 
   try {
     const results = await tmdb.getAnime(page, order)
     setCached(listCache, cacheKey, results)
     await fetchRemoteOverridesIfNeeded()
-    applyOverridesToMediaResponse(results)
-    return c.json({ status: "success", data: results })
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(results) })
   } catch (err: any) {
-    return c.json({ status: "error", message: err.message }, 500)
+    return handleRouteError(c, err, "Каталог временно недоступен")
   }
 })
 
@@ -161,7 +176,7 @@ mediaRouter.get("/tv/:id/season/:season", async (c) => {
   const origId = c.req.param("id")
   const isKp = origId.startsWith("kp_")
   const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  let id = parseInt(rawId, 10)
+  const id = parseInt(rawId, 10)
   const season = parseInt(c.req.param("season"), 10)
 
   if (isNaN(id) || isNaN(season)) {
@@ -181,7 +196,7 @@ mediaRouter.get("/tv/:id/season/:season", async (c) => {
   const cacheKey = `tv_season:v3:${tmdbId}:${season}`
   const cached = getCached<any>(detailsCache, cacheKey)
   if (cached) {
-    c.header("Cache-Control", "public, s-maxage=86400, stale-while-revalidate=43200")
+    c.header("Cache-Control", "public, max-age=300, s-maxage=86400, stale-while-revalidate=43200")
     return c.json({ status: "success", data: cached })
   }
 
@@ -190,7 +205,8 @@ mediaRouter.get("/tv/:id/season/:season", async (c) => {
     try {
       seasonDetails = await tmdb.getSeasonDetails(tmdbId, season)
     } catch (firstErr) {
-      if (!isKp) {
+      // Only try KP resolution on explicit 404 — never on transient 5xx/timeout
+      if (!isKp && isTmdbNotFound(firstErr)) {
         const kpInfo = await resolveTmdbInfoByKp(id)
         if (kpInfo?.tmdbId && kpInfo.tmdbId !== id) {
           tmdbId = kpInfo.tmdbId
@@ -202,11 +218,11 @@ mediaRouter.get("/tv/:id/season/:season", async (c) => {
         throw firstErr
       }
     }
-    setCached(detailsCache, cacheKey, seasonDetails)
-    c.header("Cache-Control", "public, s-maxage=86400, stale-while-revalidate=43200")
+    setCached(detailsCache, `tv_season:v3:${tmdbId}:${season}`, seasonDetails)
+    c.header("Cache-Control", "public, max-age=300, s-maxage=86400, stale-while-revalidate=43200")
     return c.json({ status: "success", data: seasonDetails })
   } catch (err: any) {
-    return handleRouteError(c, err, "Season details not found")
+    return handleRouteError(c, err, "Не удалось загрузить информацию о сезоне")
   }
 })
 
@@ -215,7 +231,7 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
   const origId = c.req.param("id")
   const isKp = origId.startsWith("kp_")
   const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  let id = parseInt(rawId, 10)
+  const id = parseInt(rawId, 10)
   const season = parseInt(c.req.param("season"), 10)
   const episode = parseInt(c.req.param("episode"), 10)
 
@@ -240,7 +256,7 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
       try {
         tvDetails = await tmdb.getTvDetails(tmdbId)
       } catch (firstErr) {
-        if (!isKp) {
+        if (!isKp && isTmdbNotFound(firstErr)) {
           const kpInfo = await resolveTmdbInfoByKp(id)
           if (kpInfo?.tmdbId && kpInfo.tmdbId !== id) {
             tmdbId = kpInfo.tmdbId
@@ -254,7 +270,7 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
       }
 
       const seasonData = await tmdb.getSeasonDetails(tmdbId, season).catch(() => null)
-      c.header("Cache-Control", "public, s-maxage=86400, stale-while-revalidate=43200")
+      c.header("Cache-Control", "public, max-age=300, s-maxage=86400, stale-while-revalidate=43200")
       return c.json({
         status: "success",
         data: {
@@ -270,7 +286,7 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
         }
       })
     } catch (err: any) {
-      return handleRouteError(c, err, "Pilot episode not found")
+      return handleRouteError(c, err, "Не удалось загрузить информацию о серии")
     }
   }
 
@@ -279,7 +295,7 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
     try {
       epDetails = await tmdb.getEpisodeDetails(tmdbId, season, episode)
     } catch (firstErr) {
-      if (!isKp) {
+      if (!isKp && isTmdbNotFound(firstErr)) {
         const kpInfo = await resolveTmdbInfoByKp(id)
         if (kpInfo?.tmdbId && kpInfo.tmdbId !== id) {
           epDetails = await tmdb.getEpisodeDetails(kpInfo.tmdbId, season, episode)
@@ -292,19 +308,25 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
     }
     return c.json({ status: "success", data: epDetails })
   } catch (err: any) {
-    return handleRouteError(c, err, "Episode details not found")
+    return handleRouteError(c, err, "Не удалось загрузить информацию о серии")
   }
 })
 
-// Helper to attach Alloha streams & normalized IDs with fast timeout guard
-async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number, isTv: boolean) {
+// Helper to attach Alloha streams & normalized IDs with fast, leak-free timeout guard
+async function attachAllohaAndIds(
+  details: MediaDetailsDto,
+  tmdbId: number,
+  isTv: boolean,
+): Promise<{ degraded: boolean }> {
   const imdbId = details.externalIds?.imdb || details.ids?.imdb
   const kpId = details.externalIds?.kp || details.ids?.kp
   const title = details.title || details.name
   const originalTitle = details.originalTitle || details.original_title
   const year = details.year
 
-  let allohaInfo: { kpId: number | null; imdbId: string | null; iframeUrl: string | null }
+  let allohaInfo: { kpId: number | null; imdbId: string | null; iframeUrl: string | null; degraded?: boolean }
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | null = null
   try {
     const allohaPromise = resolveAlloha(tmdbId, {
       imdbId,
@@ -315,16 +337,26 @@ async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number, isTv
       isTv,
       maxDurationMs: 1800,
     })
-    const timeoutPromise = new Promise<{ kpId: null; imdbId: null; iframeUrl: null }>((resolve) =>
-      setTimeout(() => resolve({ kpId: null, imdbId: null, iframeUrl: null }), 2000)
-    )
+    const timeoutPromise = new Promise<{ kpId: null; imdbId: null; iframeUrl: null; degraded: true }>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        resolve({ kpId: null, imdbId: null, iframeUrl: null, degraded: true })
+      }, 2000)
+    })
     allohaInfo = await Promise.race([allohaPromise, timeoutPromise])
   } catch {
-    allohaInfo = { kpId: null, imdbId: null, iframeUrl: null }
+    timedOut = true
+    allohaInfo = { kpId: null, imdbId: null, iframeUrl: null, degraded: true }
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 
   if (allohaInfo.kpId || allohaInfo.imdbId || allohaInfo.iframeUrl) {
-    details.alloha = allohaInfo
+    details.alloha = {
+      kpId: allohaInfo.kpId,
+      imdbId: allohaInfo.imdbId,
+      iframeUrl: allohaInfo.iframeUrl,
+    }
     if (!details.externalIds) details.externalIds = {}
     if (allohaInfo.kpId) details.externalIds.kp = allohaInfo.kpId
     if (allohaInfo.imdbId) details.externalIds.imdb = allohaInfo.imdbId
@@ -334,32 +366,65 @@ async function attachAllohaAndIds(details: MediaDetailsDto, tmdbId: number, isTv
     imdb: details.externalIds?.imdb || undefined,
     kp: details.externalIds?.kp || undefined,
   }
+  return { degraded: Boolean(timedOut || allohaInfo.degraded) && !details.alloha }
 }
 
-async function handleTvDetails(id: number, isKp: boolean): Promise<MediaDetailsDto> {
+interface DetailsLookupOutcome {
+  details: MediaDetailsDto
+  degraded: boolean
+}
+
+const DEGRADED_DETAILS_TTL_MS = 60 * 1000 // Short 60s TTL when Alloha timed out or failed
+
+async function handleTvDetails(id: number, isKp: boolean): Promise<DetailsLookupOutcome> {
   await fetchRemoteOverridesIfNeeded()
   const cacheKey = `tv:v6:${isKp ? "kp_" : ""}${id}`
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
   if (cached) {
-    const copy = JSON.parse(JSON.stringify(cached))
-    applyOverridesToDetails(copy)
-    return copy
+    if (cached.ids) {
+      return { details: cloneDetailsWithOverrides(cached), degraded: false }
+    }
+    // Reusing raw TMDB details warmed by image proxies / categories without skipping Alloha & IDs
+    const enriched: MediaDetailsDto = {
+      ...cached,
+      externalIds: cached.externalIds ? { ...cached.externalIds } : undefined,
+    }
+    const effectiveTmdbId = enriched.externalIds?.tmdb || id
+    const effectiveIsTv = enriched.type === "tv"
+    const { degraded } = await attachAllohaAndIds(enriched, effectiveTmdbId, effectiveIsTv)
+    setCached(detailsCache, cacheKey, enriched, degraded ? DEGRADED_DETAILS_TTL_MS : undefined)
+    return { details: cloneDetailsWithOverrides(enriched), degraded }
   }
 
   let tmdbId = id
+  let resolvedIsTv = true
   if (isKp) {
     const info = await resolveTmdbInfoByKp(id)
-    if (info?.tmdbId) tmdbId = info.tmdbId
+    if (info?.tmdbId) {
+      tmdbId = info.tmdbId
+      resolvedIsTv = info.isTv
+    }
+  }
+
+  if (!resolvedIsTv) {
+    return handleMovieDetails(tmdbId, false)
   }
 
   let details: MediaDetailsDto
   try {
     details = await tmdb.getTvDetails(tmdbId)
   } catch (lookupErr) {
-    // If TV lookup failed, fallback to movie lookup
+    // Only fall back to movie/KP on genuine 404 — NEVER on 503/429/timeout (prevents cross-media poisoning!)
+    if (!isTmdbNotFound(lookupErr)) {
+      throw lookupErr
+    }
     try {
       details = await tmdb.getMovieDetails(tmdbId)
-    } catch {
+      resolvedIsTv = false
+    } catch (secondErr) {
+      if (!isTmdbNotFound(secondErr)) {
+        throw lookupErr
+      }
       if (!isKp) {
         const kpInfo = await resolveTmdbInfoByKp(id)
         if (kpInfo?.tmdbId && kpInfo.tmdbId !== id) {
@@ -370,34 +435,44 @@ async function handleTvDetails(id: number, isKp: boolean): Promise<MediaDetailsD
     }
   }
 
-  await attachAllohaAndIds(details, tmdbId, true)
-  setCached(detailsCache, cacheKey, JSON.parse(JSON.stringify(details)))
-  applyOverridesToDetails(details)
-  return details
+  const { degraded } = await attachAllohaAndIds(details, tmdbId, resolvedIsTv)
+  const resolvedCacheKey = resolvedIsTv ? cacheKey : `movie:v6:${tmdbId}`
+  setCached(detailsCache, resolvedCacheKey, details, degraded ? DEGRADED_DETAILS_TTL_MS : undefined)
+  return { details: cloneDetailsWithOverrides(details), degraded }
 }
 
-async function handleMovieDetails(id: number, isKp: boolean): Promise<MediaDetailsDto> {
+async function handleMovieDetails(id: number, isKp: boolean): Promise<DetailsLookupOutcome> {
   await fetchRemoteOverridesIfNeeded()
   const cacheKey = `movie:v6:${isKp ? "kp_" : ""}${id}`
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
   if (cached) {
-    const copy = JSON.parse(JSON.stringify(cached))
-    applyOverridesToDetails(copy)
-    return copy
+    if (cached.ids) {
+      return { details: cloneDetailsWithOverrides(cached), degraded: false }
+    }
+    // Reusing raw TMDB details warmed by image proxies / categories without skipping Alloha & IDs
+    const enriched: MediaDetailsDto = {
+      ...cached,
+      externalIds: cached.externalIds ? { ...cached.externalIds } : undefined,
+    }
+    const effectiveTmdbId = enriched.externalIds?.tmdb || id
+    const effectiveIsTv = enriched.type === "tv"
+    const { degraded } = await attachAllohaAndIds(enriched, effectiveTmdbId, effectiveIsTv)
+    setCached(detailsCache, cacheKey, enriched, degraded ? DEGRADED_DETAILS_TTL_MS : undefined)
+    return { details: cloneDetailsWithOverrides(enriched), degraded }
   }
 
   let tmdbId = id
-  let isTv = false
+  let resolvedIsTv = false
   if (isKp) {
     const info = await resolveTmdbInfoByKp(id)
     if (info?.tmdbId) {
       tmdbId = info.tmdbId
-      isTv = info.isTv
+      resolvedIsTv = info.isTv
     }
   }
 
   // If Alloha specifically flagged this KP entry as a TV serial (category 2), resolve TV details!
-  if (isTv) {
+  if (resolvedIsTv) {
     return handleTvDetails(tmdbId, false)
   }
 
@@ -405,10 +480,17 @@ async function handleMovieDetails(id: number, isKp: boolean): Promise<MediaDetai
   try {
     details = await tmdb.getMovieDetails(tmdbId)
   } catch (lookupErr) {
-    // If movie lookup failed (e.g. 404), fallback to TV lookup!
+    // Only fall back to TV/KP on genuine 404 — NEVER on 503/429/timeout (prevents cross-media poisoning!)
+    if (!isTmdbNotFound(lookupErr)) {
+      throw lookupErr
+    }
     try {
       details = await tmdb.getTvDetails(tmdbId)
-    } catch {
+      resolvedIsTv = true
+    } catch (secondErr) {
+      if (!isTmdbNotFound(secondErr)) {
+        throw lookupErr
+      }
       if (!isKp) {
         const kpInfo = await resolveTmdbInfoByKp(id)
         if (kpInfo?.tmdbId && kpInfo.tmdbId !== id) {
@@ -419,10 +501,10 @@ async function handleMovieDetails(id: number, isKp: boolean): Promise<MediaDetai
     }
   }
 
-  await attachAllohaAndIds(details, tmdbId, false)
-  setCached(detailsCache, cacheKey, JSON.parse(JSON.stringify(details)))
-  applyOverridesToDetails(details)
-  return details
+  const { degraded } = await attachAllohaAndIds(details, tmdbId, resolvedIsTv)
+  const resolvedCacheKey = resolvedIsTv ? `tv:v6:${tmdbId}` : cacheKey
+  setCached(detailsCache, resolvedCacheKey, details, degraded ? DEGRADED_DETAILS_TTL_MS : undefined)
+  return { details: cloneDetailsWithOverrides(details), degraded }
 }
 
 // GET /api/v1/movie/:id & /api/v2/movie/:id
@@ -437,10 +519,13 @@ mediaRouter.get("/movie/:id", async (c) => {
   }
 
   try {
-    const details = isTvParam ? await handleTvDetails(id, isKp) : await handleMovieDetails(id, isKp)
-    return c.json({ status: "success", data: details })
+    const outcome = isTvParam ? await handleTvDetails(id, isKp) : await handleMovieDetails(id, isKp)
+    if (outcome.degraded) {
+      c.set(SHORT_CACHE_TTL_CONTEXT_KEY, 60)
+    }
+    return c.json({ status: "success", data: outcome.details })
   } catch (err: any) {
-    return handleRouteError(c, err, "Failed to fetch movie details")
+    return handleRouteError(c, err, "Не удалось загрузить информацию о фильме")
   }
 })
 
@@ -456,10 +541,13 @@ mediaRouter.get("/tv/:id", async (c) => {
   }
 
   try {
-    const details = isMovieParam ? await handleMovieDetails(id, isKp) : await handleTvDetails(id, isKp)
-    return c.json({ status: "success", data: details })
+    const outcome = isMovieParam ? await handleMovieDetails(id, isKp) : await handleTvDetails(id, isKp)
+    if (outcome.degraded) {
+      c.set(SHORT_CACHE_TTL_CONTEXT_KEY, 60)
+    }
+    return c.json({ status: "success", data: outcome.details })
   } catch (err: any) {
-    return handleRouteError(c, err, "Failed to fetch TV details")
+    return handleRouteError(c, err, "Не удалось загрузить информацию о сериале")
   }
 })
 
@@ -467,7 +555,6 @@ mediaRouter.get("/tv/:id", async (c) => {
 mediaRouter.get("/media/:id", async (c) => {
   const origId = c.req.param("id")
   const isTvParam = c.req.query("type") === "tv" || origId.startsWith("tv_")
-  const isMovieParam = c.req.query("type") === "movie" || origId.startsWith("movie_")
   const isKp = origId.startsWith("kp_")
   const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
   const id = parseInt(rawId, 10)
@@ -476,17 +563,13 @@ mediaRouter.get("/media/:id", async (c) => {
   }
 
   try {
-    let details: MediaDetailsDto
-    if (isTvParam) {
-      details = await handleTvDetails(id, isKp)
-    } else if (isMovieParam) {
-      details = await handleMovieDetails(id, isKp)
-    } else {
-      details = await handleMovieDetails(id, isKp)
+    const outcome = isTvParam ? await handleTvDetails(id, isKp) : await handleMovieDetails(id, isKp)
+    if (outcome.degraded) {
+      c.set(SHORT_CACHE_TTL_CONTEXT_KEY, 60)
     }
-    return c.json({ status: "success", data: details })
+    return c.json({ status: "success", data: outcome.details })
   } catch (err: any) {
-    return handleRouteError(c, err, "Failed to fetch media details")
+    return handleRouteError(c, err, "Не удалось загрузить информацию")
   }
 })
 
@@ -509,7 +592,7 @@ mediaRouter.get("/person/:id", async (c) => {
     setCached(detailsCache, cacheKey, details)
     return c.json({ status: "success", data: details })
   } catch (err: any) {
-    return handleRouteError(c, err, "Failed to fetch person details")
+    return handleRouteError(c, err, "Не удалось загрузить информацию о персоне")
   }
 })
 
@@ -517,10 +600,12 @@ mediaRouter.get("/person/:id", async (c) => {
 const handleMediaImages = async (c: any) => {
   const origId = c.req.param("id")
   const path = c.req.path
-  let isTv = c.req.query("type") === "tv" || origId.startsWith("tv_") || path.includes("/tv/")
+  const isExplicitMovie = c.req.query("type") === "movie" || origId.startsWith("movie_") || path.includes("/movie/")
+  const isExplicitTv = c.req.query("type") === "tv" || origId.startsWith("tv_") || path.includes("/tv/")
+  let isTv = isExplicitTv
   const isKp = origId.startsWith("kp_")
   const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  let id = parseInt(rawId, 10)
+  const id = parseInt(rawId, 10)
   if (isNaN(id)) {
     return c.json({ status: "error", message: "Invalid media ID" }, 400)
   }
@@ -535,8 +620,8 @@ const handleMediaImages = async (c: any) => {
       }
     }
 
-    const cacheKey = `images:v3:${isTv ? "tv" : "movie"}:${tmdbId}`
-    const cached = getCached<any>(detailsCache, cacheKey)
+    const initialCacheKey = `images:v3:${isTv ? "tv" : "movie"}:${tmdbId}`
+    const cached = getCached<any>(detailsCache, initialCacheKey)
     if (cached) {
       return c.json({ status: "success", data: cached })
     }
@@ -545,39 +630,38 @@ const handleMediaImages = async (c: any) => {
     try {
       images = await tmdb.getMediaImages(tmdbId, isTv)
     } catch (firstErr) {
-      // Fallback 1: Maybe it's the other media type (movie vs tv)?
-      try {
-        images = await tmdb.getMediaImages(tmdbId, !isTv)
-        isTv = !isTv
-      } catch {
-        // Fallback 2: If origId wasn't prefixed with "kp_", try resolving as KP ID
-        if (!isKp) {
-          try {
-            const kpInfo = await resolveTmdbInfoByKp(id)
-            if (kpInfo?.tmdbId && kpInfo.tmdbId !== id) {
-              const targetIsTv = kpInfo.isTv
-              try {
-                images = await tmdb.getMediaImages(kpInfo.tmdbId, targetIsTv)
-              } catch {
-                images = await tmdb.getMediaImages(kpInfo.tmdbId, !targetIsTv)
-              }
-              tmdbId = kpInfo.tmdbId
-            } else {
-              throw firstErr
-            }
-          } catch {
+      // Only try fallbacks on explicit 404 — never on transient 5xx/timeout
+      if (!isTmdbNotFound(firstErr)) {
+        throw firstErr
+      }
+      // Fallback 1: Try other media type only if caller did not specify an explicit opposite type
+      if (!isExplicitMovie && !isExplicitTv) {
+        try {
+          images = await tmdb.getMediaImages(tmdbId, !isTv)
+          isTv = !isTv
+        } catch (secondErr) {
+          if (!isTmdbNotFound(secondErr) || isKp) {
             throw firstErr
           }
-        } else {
-          throw firstErr
+          const kpInfo = await resolveTmdbInfoByKp(id)
+          if (kpInfo?.tmdbId && kpInfo.tmdbId !== id) {
+            isTv = kpInfo.isTv
+            tmdbId = kpInfo.tmdbId
+            images = await tmdb.getMediaImages(tmdbId, isTv)
+          } else {
+            throw firstErr
+          }
         }
+      } else {
+        throw firstErr
       }
     }
 
-    setCached(detailsCache, cacheKey, images)
+    const resolvedCacheKey = `images:v3:${isTv ? "tv" : "movie"}:${tmdbId}`
+    setCached(detailsCache, resolvedCacheKey, images)
     return c.json({ status: "success", data: images })
   } catch (err: any) {
-    return handleRouteError(c, err, "Failed to fetch media images")
+    return handleRouteError(c, err, "Не удалось загрузить изображения")
   }
 }
 
@@ -591,7 +675,10 @@ mediaRouter.get("/tv/:id/images", handleMediaImages)
 
 // GET /api/v1/overrides & /api/v1/admin/overrides
 const handleGetOverrides = async (c: any) => {
-  await fetchRemoteOverridesIfNeeded(true)
+  // Normal SWR by default so periodic client polling never stalls on live Firebase RTDB;
+  // pass ?fresh=1 when an explicit live sync is needed.
+  const forceFresh = c.req.query("fresh") === "1"
+  await fetchRemoteOverridesIfNeeded(forceFresh)
   c.header("Cache-Control", "no-cache, no-store, must-revalidate")
   return c.json({ status: "success", data: getAllOverrides() })
 }
@@ -616,6 +703,8 @@ const handleSaveOverride = async (c: any) => {
       logoUrl: body.logoUrl || undefined,
       backdropUrl: body.backdropUrl || undefined,
       backdropUrls: Array.isArray(body.backdropUrls) ? body.backdropUrls.filter((u: any) => typeof u === "string" && Boolean(u)) : undefined,
+      backdropFocusX: parseFiniteFocus(body.backdropFocusX),
+      backdropFocusY: parseFiniteFocus(body.backdropFocusY),
       updatedAt: Math.floor(Date.now() / 1000),
       updatedBy: body.updatedBy || "admin",
     }
@@ -623,11 +712,10 @@ const handleSaveOverride = async (c: any) => {
     const authToken = c.get("authToken") as string | undefined
     await saveOverride(item, authToken)
 
-    // Invalidate detailsCache and listCache immediately
+    // Invalidate detailsCache and listCache immediately ONLY after durable write succeeds
     const idsToInvalidate = [
       item.mediaId,
-      item.mediaId.replace(/^kp_/, ""),
-      item.mediaId.replace(/^tmdb_/, ""),
+      item.mediaId.replace(/^(movie_|tv_|kp_|tmdb_)/, ""),
       item.tmdbId ? String(item.tmdbId) : undefined,
       item.kpId ? String(item.kpId) : undefined,
       item.kpId ? `kp_${item.kpId}` : undefined,
@@ -646,11 +734,13 @@ const handleSaveOverride = async (c: any) => {
     listCache.clear()
     imageNotFoundCache.clear()
     clearSearchCaches()
+    clearTmdbSubrequestCache()
 
     c.header("Cache-Control", "no-cache, no-store, must-revalidate")
     return c.json({ status: "success", data: item })
   } catch (err: any) {
-    return c.json({ status: "error", message: err.message || "Failed to save override" }, 500)
+    console.error("[Overrides] Save failed:", err)
+    return c.json({ status: "error", message: "Не удалось сохранить изменения" }, 502)
   }
 }
 mediaRouter.post("/admin/overrides", handleSaveOverride)
@@ -661,26 +751,44 @@ const handleDeleteOverride = async (c: any) => {
   const id = c.req.param("id")
   if (!id) return c.json({ status: "error", message: "Missing ID" }, 400)
 
-  const authToken = c.get("authToken") as string | undefined
-  const deleted = await deleteOverride(id, authToken)
+  try {
+    const authToken = c.get("authToken") as string | undefined
+    const existingOverride = getOverride(id)
+    const deleted = await deleteOverride(id, authToken)
 
-  const idsToInvalidate = [
-    id,
-    id.replace(/^kp_/, ""),
-    id.replace(/^tmdb_/, ""),
-    `kp_${id}`,
-  ]
-  for (const key of idsToInvalidate) {
-    detailsCache.delete(`movie:v6:${key}`)
-    detailsCache.delete(`tv:v6:${key}`)
-    detailsCache.delete(`images:v3:movie:${key}`)
-    detailsCache.delete(`images:v3:tv:${key}`)
+    const idsToInvalidate = Array.from(
+      new Set(
+        [
+          id,
+          id.replace(/^(movie_|tv_|kp_|tmdb_)/, ""),
+          `kp_${id.replace(/^kp_/, "")}`,
+          existingOverride?.mediaId,
+          existingOverride?.mediaId?.replace(/^(movie_|tv_|kp_|tmdb_)/, ""),
+          existingOverride?.tmdbId ? String(existingOverride.tmdbId) : undefined,
+          existingOverride?.kpId ? String(existingOverride.kpId) : undefined,
+          existingOverride?.kpId ? `kp_${existingOverride.kpId}` : undefined,
+        ].filter(Boolean) as string[]
+      )
+    )
+    for (const key of idsToInvalidate) {
+      detailsCache.delete(`movie:v6:${key}`)
+      detailsCache.delete(`tv:v6:${key}`)
+      detailsCache.delete(`movie:v6:kp_${key}`)
+      detailsCache.delete(`tv:v6:kp_${key}`)
+      detailsCache.delete(`images:v3:movie:${key}`)
+      detailsCache.delete(`images:v3:tv:${key}`)
+    }
+    listCache.clear()
+    imageNotFoundCache.clear()
+    clearSearchCaches()
+    clearTmdbSubrequestCache()
+
+    c.header("Cache-Control", "no-cache, no-store, must-revalidate")
+    return c.json({ status: "success", data: { deleted } })
+  } catch (err: any) {
+    console.error("[Overrides] Delete failed:", err)
+    return c.json({ status: "error", message: "Не удалось удалить изменения" }, 502)
   }
-  listCache.clear()
-  clearSearchCaches()
-
-  c.header("Cache-Control", "no-cache, no-store, must-revalidate")
-  return c.json({ status: "success", data: { deleted } })
 }
 mediaRouter.delete("/admin/overrides/:id", handleDeleteOverride)
 mediaRouter.delete("/overrides/:id", handleDeleteOverride)

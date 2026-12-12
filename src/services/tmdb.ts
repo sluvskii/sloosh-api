@@ -1,5 +1,6 @@
 import { LRUCache } from "lru-cache"
 import { config } from "../config"
+import { estimateObjectBytes } from "./cache"
 import { localizeCountry, resolveCountryCode, localizePlaceOfBirth } from "../utils/countries"
 import type {
   MediaDto,
@@ -77,14 +78,38 @@ export interface TmdbFetchOptions {
   timeoutMs?: number
 }
 
-export async function tmdbFetch<T>(
+const inFlightTmdbFetches = new Map<string, Promise<any>>()
+
+function buildAbortSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  if (!externalSignal) return timeoutSignal
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([externalSignal, timeoutSignal])
+  }
+  return externalSignal
+}
+
+function parseRetryDelayMs(res: Response): number {
+  if (res.status === 429) {
+    const retryAfter = res.headers.get("retry-after")
+    if (retryAfter) {
+      const sec = Number(retryAfter)
+      if (Number.isFinite(sec) && sec > 0) {
+        return Math.max(150, Math.min(Math.round(sec * 1000), 2000))
+      }
+    }
+    return 350 + Math.floor(Math.random() * 200)
+  }
+  return 150 + Math.floor(Math.random() * 100)
+}
+
+async function executeTmdbFetch<T>(
+  url: string,
   endpoint: string,
-  params: Record<string, string> = {},
-  options: TmdbFetchOptions = {},
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
 ): Promise<T> {
-  const url = buildUrl(endpoint, params)
   const headers = buildHeaders()
-  const timeoutMs = options.timeoutMs ?? 6000
   const maxAttempts = 2
 
   let lastError: unknown
@@ -92,14 +117,14 @@ export async function tmdbFetch<T>(
     try {
       const res = await fetch(url, {
         headers,
-        signal: options.signal ?? AbortSignal.timeout(timeoutMs),
+        signal: buildAbortSignal(timeoutMs, externalSignal),
       })
       if (!res.ok) {
         const httpErr = new TmdbHttpError(res.status, `TMDB error ${res.status}: ${res.statusText} at ${endpoint}`)
         // Only retry transient upstream statuses (429 / 5xx), never 400/401/403/404.
-        if (attempt < maxAttempts && (res.status === 429 || res.status >= 500) && !options.signal?.aborted) {
+        if (attempt < maxAttempts && (res.status === 429 || res.status >= 500) && !externalSignal?.aborted) {
           lastError = httpErr
-          await new Promise((r) => setTimeout(r, 150))
+          await new Promise((r) => setTimeout(r, parseRetryDelayMs(res)))
           continue
         }
         throw httpErr
@@ -110,8 +135,8 @@ export async function tmdbFetch<T>(
         throw err
       }
       lastError = err
-      if (attempt < maxAttempts && !options.signal?.aborted) {
-        await new Promise((r) => setTimeout(r, 150))
+      if (attempt < maxAttempts && !externalSignal?.aborted) {
+        await new Promise((r) => setTimeout(r, 150 + Math.floor(Math.random() * 100)))
         continue
       }
       throw err
@@ -120,24 +145,60 @@ export async function tmdbFetch<T>(
   throw lastError
 }
 
+export async function tmdbFetch<T>(
+  endpoint: string,
+  params: Record<string, string> = {},
+  options: TmdbFetchOptions = {},
+): Promise<T> {
+  const url = buildUrl(endpoint, params)
+  const timeoutMs = options.timeoutMs ?? 6000
+
+  // Coalesce concurrent identical upstream fetches when no caller-specific AbortSignal is attached.
+  if (!options.signal) {
+    const existing = inFlightTmdbFetches.get(url)
+    if (existing) {
+      return existing as Promise<T>
+    }
+    const pending = executeTmdbFetch<T>(url, endpoint, timeoutMs).finally(() => {
+      inFlightTmdbFetches.delete(url)
+    })
+    inFlightTmdbFetches.set(url, pending)
+    return pending
+  }
+
+  return executeTmdbFetch<T>(url, endpoint, timeoutMs, options.signal)
+}
+
 const tmdbSubrequestCache = new LRUCache<string, any>({
-  max: 1000,
-  ttl: 1000 * 60 * 60 * 12, // 12 hours
+  max: 500,
+  maxSize: 16 * 1024 * 1024, // 16 MB cap
+  sizeCalculation: (v) => Math.max(128, estimateObjectBytes(v)),
+  ttl: 1000 * 60 * 60 * 6, // 6 hours
 })
+
+function canonicalTmdbCacheKey(endpoint: string, params: Record<string, string>): string {
+  const sorted = Object.entries(params)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return `${endpoint}:${JSON.stringify(sorted)}`
+}
 
 export async function tmdbFetchCached<T>(
   endpoint: string,
   params: Record<string, string> = {},
-  ttlMs: number = 1000 * 60 * 60 * 12,
+  ttlMs: number | ((result: T) => number) = 1000 * 60 * 60 * 6,
   options: TmdbFetchOptions = {},
 ): Promise<T> {
-  const cacheKey = `${endpoint}:${JSON.stringify(params)}`
+  const cacheKey = canonicalTmdbCacheKey(endpoint, params)
   const cached = tmdbSubrequestCache.get(cacheKey)
   if (cached !== undefined) {
     return cached as T
   }
   const result = await tmdbFetch<T>(endpoint, params, options)
-  tmdbSubrequestCache.set(cacheKey, result, { ttl: ttlMs })
+  const resolvedTtl = typeof ttlMs === "function" ? ttlMs(result) : ttlMs
+  if (resolvedTtl > 0) {
+    tmdbSubrequestCache.set(cacheKey, result, { ttl: resolvedTtl })
+  }
   return result
 }
 
@@ -756,39 +817,62 @@ export class TMDBService {
       logoUrl = formatImageUrl(chosenLogo.file_path, "original") || null
     }
 
-    const availableLogos: any[] = logos.map((l: any) => ({
-      url: formatImageUrl(l.file_path, "original") || "",
-      filePath: l.file_path,
-      file_path: l.file_path,
-      width: l.width,
-      height: l.height,
-      aspectRatio: l.aspect_ratio,
-      aspect_ratio: l.aspect_ratio,
-      iso6391: l.iso_639_1,
-      iso_639_1: l.iso_639_1,
-      voteAverage: l.vote_average,
-      vote_average: l.vote_average,
-      voteCount: l.vote_count,
-      vote_count: l.vote_count,
-    })).filter((l: any) => Boolean(l.url))
+    const sortLogoRank = (a: any, b: any) => {
+      const langRank = (lang: string | null | undefined) => (lang === "ru" ? 0 : lang === "en" ? 1 : 2)
+      const diff = langRank(a.iso_639_1) - langRank(b.iso_639_1)
+      if (diff !== 0) return diff
+      return ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0))
+    }
+    const sortPosterRank = (a: any, b: any) => {
+      const langRank = (lang: string | null | undefined) =>
+        (!lang || lang === "" || lang === "xx") ? 0 : lang === "ru" ? 1 : lang === "en" ? 2 : 3
+      const diff = langRank(a.iso_639_1) - langRank(b.iso_639_1)
+      if (diff !== 0) return diff
+      return ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0))
+    }
 
-    const availablePosters: any[] = (data.images?.posters || []).map((p: any) => ({
-      url: formatImageUrl(p.file_path, "w500") || "",
-      filePath: p.file_path,
-      file_path: p.file_path,
-      width: p.width,
-      height: p.height,
-      aspectRatio: p.aspect_ratio,
-      aspect_ratio: p.aspect_ratio,
-      iso6391: p.iso_639_1,
-      iso_639_1: p.iso_639_1,
-      voteAverage: p.vote_average,
-      vote_average: p.vote_average,
-      voteCount: p.vote_count,
-      vote_count: p.vote_count,
-    })).filter((p: any) => Boolean(p.url))
+    const availableLogos: any[] = [...logos]
+      .sort(sortLogoRank)
+      .slice(0, 30)
+      .map((l: any) => ({
+        url: formatImageUrl(l.file_path, "original") || "",
+        filePath: l.file_path,
+        file_path: l.file_path,
+        width: l.width,
+        height: l.height,
+        aspectRatio: l.aspect_ratio,
+        aspect_ratio: l.aspect_ratio,
+        iso6391: l.iso_639_1,
+        iso_639_1: l.iso_639_1,
+        voteAverage: l.vote_average,
+        vote_average: l.vote_average,
+        voteCount: l.vote_count,
+        vote_count: l.vote_count,
+      }))
+      .filter((l: any) => Boolean(l.url))
 
-    const textlessPosters = (data.images?.posters || []).filter((p: any) => !p.iso_639_1 || p.iso_639_1 === "" || p.iso_639_1 === "xx")
+    const rawPosters = data.images?.posters || []
+    const availablePosters: any[] = [...rawPosters]
+      .sort(sortPosterRank)
+      .slice(0, 60)
+      .map((p: any) => ({
+        url: formatImageUrl(p.file_path, "w500") || "",
+        filePath: p.file_path,
+        file_path: p.file_path,
+        width: p.width,
+        height: p.height,
+        aspectRatio: p.aspect_ratio,
+        aspect_ratio: p.aspect_ratio,
+        iso6391: p.iso_639_1,
+        iso_639_1: p.iso_639_1,
+        voteAverage: p.vote_average,
+        vote_average: p.vote_average,
+        voteCount: p.vote_count,
+        vote_count: p.vote_count,
+      }))
+      .filter((p: any) => Boolean(p.url))
+
+    const textlessPosters = rawPosters.filter((p: any) => !p.iso_639_1 || p.iso_639_1 === "" || p.iso_639_1 === "xx")
     textlessPosters.sort((a: any, b: any) => ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0)))
     const chosenTextless = textlessPosters[0]
     const textlessPosterUrl = chosenTextless?.file_path ? formatImageUrl(chosenTextless.file_path, "w500") || null : null
@@ -1008,40 +1092,62 @@ export class TMDBService {
       logoUrl = formatImageUrl(chosenLogo.file_path, "original") || null
     }
 
-    const availableLogos: any[] = logos.map((l: any) => ({
-      url: formatImageUrl(l.file_path, "original") || "",
-      filePath: l.file_path,
-      file_path: l.file_path,
-      width: l.width,
-      height: l.height,
-      aspectRatio: l.aspect_ratio,
-      aspect_ratio: l.aspect_ratio,
-      iso6391: l.iso_639_1,
-      iso_639_1: l.iso_639_1,
-      voteAverage: l.vote_average,
-      vote_average: l.vote_average,
-      voteCount: l.vote_count,
-      vote_count: l.vote_count,
-    })).filter((l: any) => Boolean(l.url))
+    const sortTvLogoRank = (a: any, b: any) => {
+      const langRank = (lang: string | null | undefined) => (lang === "ru" ? 0 : lang === "en" ? 1 : 2)
+      const diff = langRank(a.iso_639_1) - langRank(b.iso_639_1)
+      if (diff !== 0) return diff
+      return ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0))
+    }
+    const sortTvPosterRank = (a: any, b: any) => {
+      const langRank = (lang: string | null | undefined) =>
+        (!lang || lang === "" || lang === "xx") ? 0 : lang === "ru" ? 1 : lang === "en" ? 2 : 3
+      const diff = langRank(a.iso_639_1) - langRank(b.iso_639_1)
+      if (diff !== 0) return diff
+      return ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0))
+    }
 
-    const availablePosters: any[] = (data.images?.posters || []).map((p: any) => ({
-      url: formatImageUrl(p.file_path, "w500") || "",
-      filePath: p.file_path,
-      file_path: p.file_path,
-      width: p.width,
-      height: p.height,
-      aspectRatio: p.aspect_ratio,
-      aspect_ratio: p.aspect_ratio,
-      iso6391: p.iso_639_1,
-      iso_639_1: p.iso_639_1,
-      voteAverage: p.vote_average,
-      vote_average: p.vote_average,
-      voteCount: p.vote_count,
-      vote_count: p.vote_count,
-    })).filter((p: any) => Boolean(p.url))
+    const availableLogos: any[] = [...logos]
+      .sort(sortTvLogoRank)
+      .slice(0, 30)
+      .map((l: any) => ({
+        url: formatImageUrl(l.file_path, "original") || "",
+        filePath: l.file_path,
+        file_path: l.file_path,
+        width: l.width,
+        height: l.height,
+        aspectRatio: l.aspect_ratio,
+        aspect_ratio: l.aspect_ratio,
+        iso6391: l.iso_639_1,
+        iso_639_1: l.iso_639_1,
+        voteAverage: l.vote_average,
+        vote_average: l.vote_average,
+        voteCount: l.vote_count,
+        vote_count: l.vote_count,
+      }))
+      .filter((l: any) => Boolean(l.url))
 
+    const rawTvPosters = data.images?.posters || []
+    const availablePosters: any[] = [...rawTvPosters]
+      .sort(sortTvPosterRank)
+      .slice(0, 60)
+      .map((p: any) => ({
+        url: formatImageUrl(p.file_path, "w500") || "",
+        filePath: p.file_path,
+        file_path: p.file_path,
+        width: p.width,
+        height: p.height,
+        aspectRatio: p.aspect_ratio,
+        aspect_ratio: p.aspect_ratio,
+        iso6391: p.iso_639_1,
+        iso_639_1: p.iso_639_1,
+        voteAverage: p.vote_average,
+        vote_average: p.vote_average,
+        voteCount: p.vote_count,
+        vote_count: p.vote_count,
+      }))
+      .filter((p: any) => Boolean(p.url))
 
-    const textlessPosters = (data.images?.posters || []).filter((p: any) => !p.iso_639_1 || p.iso_639_1 === "" || p.iso_639_1 === "xx")
+    const textlessPosters = rawTvPosters.filter((p: any) => !p.iso_639_1 || p.iso_639_1 === "" || p.iso_639_1 === "xx")
     textlessPosters.sort((a: any, b: any) => ((b.vote_count || 0) - (a.vote_count || 0)) || ((b.vote_average || 0) - (a.vote_average || 0)))
     const chosenTextless = textlessPosters[0]
     const textlessPosterUrl = chosenTextless?.file_path ? formatImageUrl(chosenTextless.file_path, "w500") || null : null
@@ -1380,9 +1486,9 @@ export class TMDBService {
       vote_count: item.vote_count,
     })
 
-    const logos = (data.logos || []).map((l: any) => formatItem(l, "original")).filter((l: any) => Boolean(l.url))
-    const posters = (data.posters || []).map((p: any) => formatItem(p, "w500")).filter((p: any) => Boolean(p.url))
-    const backdrops = (data.backdrops || []).map((b: any) => formatItem(b, "original")).filter((b: any) => Boolean(b.url))
+    const logos = (data.logos || []).slice(0, 80).map((l: any) => formatItem(l, "original")).filter((l: any) => Boolean(l.url))
+    const posters = (data.posters || []).slice(0, 150).map((p: any) => formatItem(p, "w500")).filter((p: any) => Boolean(p.url))
+    const backdrops = (data.backdrops || []).slice(0, 80).map((b: any) => formatItem(b, "original")).filter((b: any) => Boolean(b.url))
 
     return {
       logos,

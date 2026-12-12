@@ -1,4 +1,4 @@
-import { mapRawMovie, mapRawTv, tmdbFetch } from "../services/tmdb"
+import { mapRawMovie, mapRawTv, tmdbFetch, tmdbFetchCached } from "../services/tmdb"
 import type { MediaDto } from "../types/models"
 import type { MediaBranch } from "./genres"
 import type { NormalizedSearchQuery } from "./contract"
@@ -173,8 +173,21 @@ function mapSearchItems(rawItems: any[], fallbackBranch: MediaBranch): MediaDto[
   return mapped
 }
 
+const DISCOVER_PAGE_POSITIVE_TTL_MS = 5 * 60 * 1000
+const DISCOVER_PAGE_EMPTY_TTL_MS = 45 * 1000
+
 export async function fetchUpstreamPage(plan: BranchPlan, options: { signal?: AbortSignal } = {}): Promise<UpstreamPage> {
-  const data: any = await tmdbFetch<any>(plan.endpoint, plan.params, options.signal ? { signal: options.signal } : {})
+  const fetchOpts = options.signal ? { signal: options.signal } : {}
+  // Cache individual /discover pages (with in-flight dedup) so mixed-discover pagination
+  // across pages 1..8 reuses already-fetched prefix pages instead of 4.5x amplifying upstream load.
+  const data: any = plan.endpoint.startsWith("/discover/")
+    ? await tmdbFetchCached<any>(
+        plan.endpoint,
+        plan.params,
+        (res) => (Array.isArray(res?.results) && res.results.length > 0 ? DISCOVER_PAGE_POSITIVE_TTL_MS : DISCOVER_PAGE_EMPTY_TTL_MS),
+        fetchOpts,
+      )
+    : await tmdbFetch<any>(plan.endpoint, plan.params, fetchOpts)
   const rawItems: any[] = Array.isArray(data?.results) ? data.results : []
   const items = plan.endpoint.startsWith("/search/") ? mapSearchItems(rawItems, plan.branch) : rawItems.map((item) => (plan.branch === "tv" ? mapRawTv(item) : mapRawMovie(item)))
   const page = Number(data?.page) || Number(plan.params.page) || 1

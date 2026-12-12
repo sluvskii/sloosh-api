@@ -1,10 +1,35 @@
 import { Hono } from "hono"
 import { config } from "../config"
-import { tmdb } from "../services/tmdb"
-import { listCache, getCached, setCached } from "../services/cache"
-import type { CategorySectionDto, MediaResponse } from "../types/models"
+import { tmdb, TmdbHttpError } from "../services/tmdb"
+import { listCache, detailsCache, getCached, setCached } from "../services/cache"
+import { applyOverridesToMediaResponseCopy, fetchRemoteOverridesIfNeeded } from "../services/overrides"
+import type { CategorySectionDto, MediaDetailsDto, MediaResponse } from "../types/models"
 
 export const categoriesRouter = new Hono()
+
+function handleCategoryError(c: any, err: any) {
+  if (err instanceof TmdbHttpError && err.status === 404) {
+    return c.json({ status: "error", message: "Медиа или ресурс не найден" }, 404)
+  }
+  const aborted = err?.name === "AbortError" || err?.name === "TimeoutError"
+  if (aborted) {
+    return c.json({ status: "error", message: "Каталог не ответил вовремя. Повторите запрос." }, 504)
+  }
+  if (err instanceof TmdbHttpError) {
+    return c.json({ status: "error", message: "Каталог временно недоступен. Повторите запрос." }, 502)
+  }
+  console.error("[CategoriesRoute] Unexpected error:", err)
+  return c.json({ status: "error", message: "Каталог временно недоступен" }, 500)
+}
+
+async function getCachedDetails(id: number, type: "movie" | "tv"): Promise<MediaDetailsDto> {
+  const key = `${type}:v6:${id}`
+  const cached = getCached<MediaDetailsDto>(detailsCache, key)
+  if (cached) return cached
+  const details = type === "tv" ? await tmdb.getTvDetails(id) : await tmdb.getMovieDetails(id)
+  setCached(detailsCache, key, details)
+  return details
+}
 
 // GET /api/v1/categories
 categoriesRouter.get("/categories", (c) => {
@@ -42,7 +67,10 @@ categoriesRouter.get("/collection/:id", async (c) => {
   if (studio) {
     const cacheKey = `collection:${studio.id}:${page}`
     const cached = getCached<MediaResponse>(listCache, cacheKey)
-    if (cached) return c.json({ status: "success", data: cached })
+    if (cached) {
+      await fetchRemoteOverridesIfNeeded()
+      return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
+    }
 
     try {
       let result: MediaResponse
@@ -55,20 +83,29 @@ categoriesRouter.get("/collection/:id", async (c) => {
       }
 
       setCached(listCache, cacheKey, result)
-      return c.json({ status: "success", data: result })
+      await fetchRemoteOverridesIfNeeded()
+      return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(result) })
     } catch (err: any) {
-      return c.json({ status: "error", message: err.message }, 500)
+      return handleCategoryError(c, err)
     }
   }
 
   // If numeric ID and not in studios list, check if it's a numeric company ID
   const numId = parseInt(idOrSlug, 10)
-  if (!isNaN(numId)) {
+  if (!isNaN(numId) && numId > 0) {
+    const cacheKey = `collection:company:${numId}:${page}`
+    const cached = getCached<MediaResponse>(listCache, cacheKey)
+    if (cached) {
+      await fetchRemoteOverridesIfNeeded()
+      return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
+    }
     try {
       const result = await tmdb.getByCompany(numId, page)
-      return c.json({ status: "success", data: result })
+      setCached(listCache, cacheKey, result)
+      await fetchRemoteOverridesIfNeeded()
+      return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(result) })
     } catch (err: any) {
-      return c.json({ status: "error", message: err.message }, 500)
+      return handleCategoryError(c, err)
     }
   }
 
@@ -78,7 +115,7 @@ categoriesRouter.get("/collection/:id", async (c) => {
 // GET /api/v1/media/:type/:id/related/studio
 categoriesRouter.get("/media/:type/:id/related/studio", async (c) => {
   const type = c.req.param("type") === "tv" ? "tv" : "movie"
-  const rawId = c.req.param("id").replace(/^(tmdb_|kp_)/, "")
+  const rawId = c.req.param("id").replace(/^(tmdb_|kp_|tv_|movie_)/, "")
   const id = parseInt(rawId, 10)
   const page = Math.min(Math.max(1, parseInt(c.req.query("page") || "1", 10) || 1), 500)
 
@@ -91,11 +128,18 @@ categoriesRouter.get("/media/:type/:id/related/studio", async (c) => {
     let companyName = ""
 
     if (type === "tv") {
-      const tv = await tmdb.getTvDetails(id)
+      const tv = await getCachedDetails(id, "tv")
       const firstNetwork = tv.networks?.[0]
       if (firstNetwork) {
-        const response = await tmdb.getByNetwork(firstNetwork.id, page)
-        const otherItems = response.results.filter((item) => item.id !== String(id))
+        const netKey = `related:net:${firstNetwork.id}:${page}`
+        let response = getCached<MediaResponse>(listCache, netKey)
+        if (!response) {
+          response = await tmdb.getByNetwork(firstNetwork.id, page)
+          setCached(listCache, netKey, response)
+        }
+        await fetchRemoteOverridesIfNeeded()
+        const withOverrides = applyOverridesToMediaResponseCopy(response)
+        const otherItems = withOverrides.results.filter((item) => item.id !== String(id))
         return c.json({
           status: "success",
           data: {
@@ -111,7 +155,7 @@ categoriesRouter.get("/media/:type/:id/related/studio", async (c) => {
         })
       }
     } else {
-      const movie = await tmdb.getMovieDetails(id)
+      const movie = await getCachedDetails(id, "movie")
       const firstCompany = movie.productionCompanies?.[0]
       if (firstCompany) {
         companyId = firstCompany.id
@@ -123,8 +167,15 @@ categoriesRouter.get("/media/:type/:id/related/studio", async (c) => {
       return c.json({ status: "success", data: { results: [], items: [], label: "", page: 1, total_pages: 1, total_results: 0 } })
     }
 
-    const response = await tmdb.getByCompany(companyId, page)
-    const otherItems = response.results.filter((item) => item.id !== String(id))
+    const compKey = `related:comp:${companyId}:${page}`
+    let response = getCached<MediaResponse>(listCache, compKey)
+    if (!response) {
+      response = await tmdb.getByCompany(companyId, page)
+      setCached(listCache, compKey, response)
+    }
+    await fetchRemoteOverridesIfNeeded()
+    const withOverrides = applyOverridesToMediaResponseCopy(response)
+    const otherItems = withOverrides.results.filter((item) => item.id !== String(id))
 
     return c.json({
       status: "success",
@@ -140,25 +191,25 @@ categoriesRouter.get("/media/:type/:id/related/studio", async (c) => {
       }
     })
   } catch (err: any) {
-    return c.json({ status: "error", message: err.message }, 500)
+    return handleCategoryError(c, err)
   }
 })
 
 // GET /api/v1/media/movie/:id/collection
 categoriesRouter.get("/media/movie/:id/collection", async (c) => {
-  const rawId = c.req.param("id").replace(/^(tmdb_|kp_)/, "")
+  const rawId = c.req.param("id").replace(/^(tmdb_|kp_|movie_)/, "")
   const id = parseInt(rawId, 10)
   if (isNaN(id)) {
     return c.json({ status: "error", message: "Invalid movie ID" }, 400)
   }
 
   try {
-    const movie = await tmdb.getMovieDetails(id)
+    const movie = await getCachedDetails(id, "movie")
     if (movie.collection) {
       return c.json({ status: "success", data: movie.collection })
     }
     return c.json({ status: "success", data: null })
   } catch (err: any) {
-    return c.json({ status: "error", message: err.message }, 500)
+    return handleCategoryError(c, err)
   }
 })

@@ -3,22 +3,35 @@ services:
     image: caddy:2-alpine
     container_name: sloosh-caddy
     restart: unless-stopped
+    environment:
+      GOMEMLIMIT: "200MiB"
     ports:
       - "80:80"
       - "443:443"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - .:/etc/caddy:ro
       - /opt/sloosh/data/caddy/data:/data
       - /opt/sloosh/data/caddy/config:/config
     depends_on:
       api:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - sloosh_net
     deploy:
       resources:
         limits:
-          memory: 128M
+          memory: 256M
 
   api:
     build:
@@ -33,10 +46,10 @@ services:
       PORT: "3000"
       HOST: "0.0.0.0"
       NODE_OPTIONS: "--dns-result-order=ipv4first"
-      UV_THREADPOOL_SIZE: "16"
+      UV_THREADPOOL_SIZE: "8"
       REDIS_URL: "redis://redis:6379"
       IMAGE_CACHE_DIR: "/data/image-cache"
-      IMAGE_CACHE_MAX_MB: "3500"
+      IMAGE_CACHE_MAX_MB: "2500"
     volumes:
       - /opt/sloosh/data/image-cache:/data/image-cache
     depends_on:
@@ -48,6 +61,11 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - sloosh_net
     deploy:
@@ -61,10 +79,9 @@ services:
     restart: unless-stopped
     command: >
       redis-server
-      --maxmemory 256mb
+      --maxmemory 192mb
       --maxmemory-policy allkeys-lru
-      --appendonly yes
-      --appendfsync everysec
+      --appendonly no
       --save ""
     volumes:
       - /opt/sloosh/data/redis:/data
@@ -73,6 +90,11 @@ services:
       interval: 15s
       timeout: 3s
       retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - sloosh_net
     deploy:

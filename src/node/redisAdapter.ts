@@ -9,6 +9,9 @@ import type {
 const CACHE_PREFIX = "sloosh:http:v1:"
 const EPOCH_KEY = "sloosh:http:epoch"
 const RATE_LIMIT_PREFIX = "sloosh:rl:v1:"
+const CIRCUIT_FAILURE_THRESHOLD = 3
+const CIRCUIT_OPEN_MS = 15_000
+const EPOCH_CACHE_TTL_MS = 2_000
 
 const RATE_LIMIT_LUA = `
 local current = redis.call("INCR", KEYS[1])
@@ -29,75 +32,125 @@ export function createRedisAdapters(redisUrl: string): RedisAdaptersBundle {
   const client = new Redis(redisUrl, {
     maxRetriesPerRequest: 1,
     enableReadyCheck: true,
-    commandTimeout: 600,
+    commandTimeout: 400,
     connectTimeout: 3000,
     retryStrategy: (times) => Math.min(times * 250, 5000),
   })
+
+  let consecutiveFailures = 0
+  let circuitOpenUntil = 0
 
   client.on("error", (err) => {
     console.error("[Redis] Connection error:", err.message)
   })
 
+  client.on("ready", () => {
+    consecutiveFailures = 0
+    circuitOpenUntil = 0
+  })
+
+  function isAvailable(): boolean {
+    return client.status === "ready" && Date.now() >= circuitOpenUntil
+  }
+
+  function recordSuccess(): void {
+    consecutiveFailures = 0
+  }
+
+  function recordFailure(): void {
+    consecutiveFailures += 1
+    if (consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
+      const wasOpen = Date.now() < circuitOpenUntil
+      circuitOpenUntil = Date.now() + CIRCUIT_OPEN_MS
+      if (!wasOpen) {
+        console.warn(`[Redis] Circuit breaker opened for ${CIRCUIT_OPEN_MS / 1000}s after ${consecutiveFailures} consecutive failures`)
+      }
+    }
+  }
+
   let cachedEpoch = "0"
   let cachedEpochAt = 0
+  let inFlightEpoch: Promise<string> | null = null
 
   const responseCache: ResponseCacheAdapter = {
     async get(key: string): Promise<CachedHttpEntry | null> {
-      if (client.status !== "ready") return null
+      if (!isAvailable()) return null
       try {
         const raw = await client.get(`${CACHE_PREFIX}${key}`)
+        recordSuccess()
         if (!raw) return null
         return JSON.parse(raw) as CachedHttpEntry
       } catch {
+        recordFailure()
         return null
       }
     },
 
     async set(key: string, entry: CachedHttpEntry, ttlSec: number): Promise<void> {
-      if (client.status !== "ready") return
+      if (!isAvailable()) return
       try {
         const ttl = Math.max(10, Math.floor(ttlSec))
         await client.set(`${CACHE_PREFIX}${key}`, JSON.stringify(entry), "EX", ttl)
+        recordSuccess()
       } catch {
-        // Fail open
+        recordFailure()
       }
     },
 
     async getEpoch(): Promise<string> {
       const now = Date.now()
-      if (now - cachedEpochAt < 2000) return cachedEpoch
-      if (client.status !== "ready") return cachedEpoch
-      try {
-        const val = await client.get(EPOCH_KEY)
-        cachedEpoch = val || "0"
+      if (now - cachedEpochAt < EPOCH_CACHE_TTL_MS) return cachedEpoch
+      if (!isAvailable()) {
         cachedEpochAt = now
         return cachedEpoch
-      } catch {
-        return cachedEpoch
       }
+      if (!inFlightEpoch) {
+        inFlightEpoch = (async () => {
+          try {
+            const val = await client.get(EPOCH_KEY)
+            recordSuccess()
+            cachedEpoch = val || "0"
+            cachedEpochAt = Date.now()
+            return cachedEpoch
+          } catch {
+            recordFailure()
+            // Advance timestamp on failure too so concurrent/subsequent requests don't re-stall immediately
+            cachedEpochAt = Date.now()
+            return cachedEpoch
+          } finally {
+            inFlightEpoch = null
+          }
+        })()
+      }
+      return inFlightEpoch
     },
 
     async bumpEpoch(): Promise<string> {
-      if (client.status !== "ready") {
+      if (!isAvailable()) {
         cachedEpoch = String(Date.now())
         cachedEpochAt = Date.now()
         return cachedEpoch
       }
       try {
         const next = await client.incr(EPOCH_KEY)
+        recordSuccess()
         cachedEpoch = String(next)
         cachedEpochAt = Date.now()
         return cachedEpoch
       } catch {
+        recordFailure()
         return cachedEpoch
       }
     },
 
     async ping(): Promise<boolean> {
-      if (client.status !== "ready") return false
+      if (!isAvailable()) return false
       try {
-        return (await client.ping()) === "PONG"
+        const ok = (await client.ping()) === "PONG"
+        if (ok) recordSuccess()
+        return ok
       } catch {
+        recordFailure()
         return false
       }
     },
@@ -113,7 +166,7 @@ export function createRedisAdapters(redisUrl: string): RedisAdaptersBundle {
 
   const rateLimit: RateLimitAdapter = {
     async increment(key: string, windowMs: number): Promise<RateLimitResult | null> {
-      if (client.status !== "ready") return null
+      if (!isAvailable()) return null
       try {
         const res = (await client.eval(
           RATE_LIMIT_LUA,
@@ -121,6 +174,7 @@ export function createRedisAdapters(redisUrl: string): RedisAdaptersBundle {
           `${RATE_LIMIT_PREFIX}${key}`,
           String(windowMs)
         )) as [number, number]
+        recordSuccess()
         const count = Number(res?.[0] ?? 1)
         const pttl = Number(res?.[1] ?? windowMs)
         return {
@@ -128,6 +182,7 @@ export function createRedisAdapters(redisUrl: string): RedisAdaptersBundle {
           resetSec: Math.max(1, Math.ceil(pttl / 1000)),
         }
       } catch {
+        recordFailure()
         return null
       }
     },

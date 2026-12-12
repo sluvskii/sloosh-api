@@ -32,22 +32,66 @@ let lastRemoteFetchTime = 0
 let lastLocalMutationAt = 0
 let hasCompletedInitialFetch = false
 let inFlightFetch: Promise<void> | null = null
+let lastSnapshotSignature: string | null = null
+let onOverridesChangedCallback: (() => void) | null = null
 const REMOTE_FETCH_COOLDOWN_MS = 1000 * 60 // 60 seconds cooldown; refreshes run in background after initial load
 const FAILED_RETRY_DELAY_MS = 1000 * 15 // Retry failed remote loads in background after 15 seconds
 
+export function setOverridesInvalidator(callback: (() => void) | null): void {
+  onOverridesChangedCallback = callback
+}
+
+function inferOverrideMediaKind(mediaId: string): "movie" | "tv" | "kp" | undefined {
+  if (mediaId.startsWith("movie_")) return "movie"
+  if (mediaId.startsWith("tv_")) return "tv"
+  if (mediaId.startsWith("kp_")) return "kp"
+  return undefined
+}
+
+/**
+ * Indexes an artwork override while strictly preserving movie / TV / KP identity isolation.
+ * Typed overrides (`movie_550`, `tv_550`, `kp_550`) are NEVER placed under bare numeric `"550"`
+ * so a TV override can never clobber a movie with the same TMDB numeric ID.
+ */
 function indexOverrideIntoMap(target: Map<string, MediaArtworkOverrideDto>, override: MediaArtworkOverrideDto): void {
   const mediaId = String(override.mediaId || "").trim()
+  const kind = inferOverrideMediaKind(mediaId)
+
   if (mediaId) {
     target.set(mediaId, override)
-    target.set(mediaId.replace(/^kp_/, ""), override)
-    target.set(mediaId.replace(/^tmdb_/, ""), override)
+  }
+
+  if (kind === "movie" || kind === "tv") {
+    const stripped = mediaId.slice(kind.length + 1)
+    if (stripped) {
+      target.set(`${kind}_${stripped}`, override)
+    }
+    if (override.tmdbId && override.tmdbId > 0) {
+      target.set(`${kind}_${override.tmdbId}`, override)
+    }
+    if (override.kpId && override.kpId > 0) {
+      target.set(`kp_${override.kpId}`, override)
+    }
+    return
+  }
+
+  if (kind === "kp") {
+    if (override.kpId && override.kpId > 0) {
+      target.set(`kp_${override.kpId}`, override)
+    }
+    return
+  }
+
+  // Legacy untyped override (no movie_/tv_/kp_ prefix)
+  if (mediaId) {
+    const bare = mediaId.replace(/^tmdb_/, "")
+    if (bare) target.set(bare, override)
   }
   if (override.tmdbId && override.tmdbId > 0) {
     target.set(String(override.tmdbId), override)
     target.set(`tmdb_${override.tmdbId}`, override)
   }
   if (override.kpId && override.kpId > 0) {
-    target.set(String(override.kpId), override)
     target.set(`kp_${override.kpId}`, override)
   }
 }
@@ -65,8 +109,10 @@ async function performRemoteOverridesFetch(): Promise<void> {
     })
     if (res.ok) {
       firebaseOk = true
-      const data = await res.json() as any
+      const rawText = await res.text()
+      const data = rawText ? (JSON.parse(rawText) as any) : null
       if (startedAt >= lastLocalMutationAt) {
+        const changed = hasCompletedInitialFetch && lastSnapshotSignature !== null && rawText !== lastSnapshotSignature
         if (data && typeof data === "object") {
           const nextMap = new Map<string, MediaArtworkOverrideDto>()
           for (const [_, item] of Object.entries(data)) {
@@ -80,6 +126,14 @@ async function performRemoteOverridesFetch(): Promise<void> {
           }
         } else if (data === null) {
           memoryOverrides.clear()
+        }
+        lastSnapshotSignature = rawText
+        if (changed) {
+          try {
+            onOverridesChangedCallback?.()
+          } catch {
+            // Never let invalidator errors break override sync
+          }
         }
       }
       hasCompletedInitialFetch = true
@@ -161,6 +215,7 @@ export function resetOverridesStateForTesting(): void {
   lastLocalMutationAt = 0
   hasCompletedInitialFetch = false
   inFlightFetch = null
+  lastSnapshotSignature = null
 }
 
 function saveOverrideToMemory(override: MediaArtworkOverrideDto): void {
@@ -187,71 +242,101 @@ export function normalizeOverrideImageUrl(url?: string | null): string | undefin
 }
 
 export async function saveOverride(override: MediaArtworkOverrideDto, authToken?: string): Promise<MediaArtworkOverrideDto> {
-  lastLocalMutationAt = Date.now()
-  saveOverrideToMemory(override)
-
   const cleanId = String(override.mediaId || override.tmdbId || override.kpId || "").trim()
-  if (cleanId) {
-    try {
-      const res = await fetch(getFirebaseItemUrl(cleanId, authToken), {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(override),
-        signal: AbortSignal.timeout(4000),
-      })
-      if (!res.ok) {
-        console.error("[Overrides] Firebase PUT failed:", res.status)
-      }
-    } catch (err) {
-      console.error("[Overrides] Error saving override to Firebase RTDB:", err)
-    }
+  if (!cleanId) {
+    throw new Error("Missing override media ID")
   }
+
+  const res = await fetch(getFirebaseItemUrl(cleanId, authToken), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(override),
+    signal: AbortSignal.timeout(4000),
+  })
+  if (!res.ok) {
+    console.error("[Overrides] Firebase PUT failed:", res.status)
+    throw new Error("Failed to persist artwork override")
+  }
+
+  lastLocalMutationAt = Date.now()
+  lastSnapshotSignature = null
+  saveOverrideToMemory(override)
   return override
 }
 
 export async function deleteOverride(id: string, authToken?: string): Promise<boolean> {
-  lastLocalMutationAt = Date.now()
   const clean = id.trim()
+  if (!clean) {
+    throw new Error("Missing override ID")
+  }
+
+  const res = await fetch(getFirebaseItemUrl(clean, authToken), {
+    method: "DELETE",
+    signal: AbortSignal.timeout(4000),
+  })
+  if (!res.ok) {
+    console.error("[Overrides] Firebase DELETE failed:", res.status)
+    throw new Error("Failed to delete artwork override")
+  }
+
+  lastLocalMutationAt = Date.now()
+  lastSnapshotSignature = null
   const found = memoryOverrides.get(clean)
-
   memoryOverrides.delete(clean)
-  if (found?.mediaId) memoryOverrides.delete(found.mediaId)
-  if (found?.tmdbId) {
-    memoryOverrides.delete(String(found.tmdbId))
-    memoryOverrides.delete(`tmdb_${found.tmdbId}`)
-  }
-  if (found?.kpId) {
-    memoryOverrides.delete(String(found.kpId))
-    memoryOverrides.delete(`kp_${found.kpId}`)
-  }
-
-  try {
-    const res = await fetch(getFirebaseItemUrl(clean, authToken), {
-      method: "DELETE",
-      signal: AbortSignal.timeout(4000),
-    })
-    if (!res.ok) {
-      console.error("[Overrides] Firebase DELETE failed:", res.status)
+  for (const [k, v] of Array.from(memoryOverrides.entries())) {
+    if (v === found || v.mediaId === clean) {
+      memoryOverrides.delete(k)
     }
-  } catch (err) {
-    console.error("[Overrides] Error deleting override from Firebase RTDB:", err)
   }
   return true
 }
 
-export function getOverride(id?: string | number, tmdbId?: number | null, kpId?: number | null): MediaArtworkOverrideDto | undefined {
-  if (id !== undefined && id !== null) {
-    const sId = String(id).trim()
-    const found = memoryOverrides.get(sId) || memoryOverrides.get(sId.replace(/^kp_/, "")) || memoryOverrides.get(sId.replace(/^tmdb_/, ""))
-    if (found) return found
+export function getOverride(
+  id?: string | number,
+  tmdbId?: number | null,
+  kpId?: number | null,
+  mediaType?: "movie" | "tv"
+): MediaArtworkOverrideDto | undefined {
+  const sId = id !== undefined && id !== null ? String(id).trim() : ""
+  const effectiveType =
+    mediaType ?? (sId.startsWith("tv_") ? "tv" : sId.startsWith("movie_") ? "movie" : undefined)
+
+  // 1. Exact ID lookup (handles canonical movie_123, tv_123, kp_123)
+  if (sId) {
+    const exact = memoryOverrides.get(sId)
+    if (exact) return exact
   }
-  if (tmdbId && tmdbId > 0) {
-    const found = memoryOverrides.get(String(tmdbId)) || memoryOverrides.get(`tmdb_${tmdbId}`)
-    if (found) return found
+
+  // 2. Typed media lookup (e.g. movie_550 or tv_550)
+  const strippedNumeric = sId.replace(/^(movie_|tv_|tmdb_|kp_)/, "")
+  if (effectiveType) {
+    if (tmdbId && tmdbId > 0) {
+      const typedByTmdb = memoryOverrides.get(`${effectiveType}_${tmdbId}`)
+      if (typedByTmdb) return typedByTmdb
+    }
+    if (strippedNumeric) {
+      const typedById = memoryOverrides.get(`${effectiveType}_${strippedNumeric}`)
+      if (typedById) return typedById
+    }
   }
+
+  // 3. Kinopoisk ID lookup (globally unique on Kinopoisk)
   if (kpId && kpId > 0) {
-    const found = memoryOverrides.get(String(kpId)) || memoryOverrides.get(`kp_${kpId}`)
-    if (found) return found
+    const byKp = memoryOverrides.get(`kp_${kpId}`)
+    if (byKp) return byKp
+  }
+  if (sId.startsWith("kp_")) {
+    return undefined
+  }
+
+  // 4. Legacy untyped records only (never contains opposite-type movie_/tv_ entries)
+  if (tmdbId && tmdbId > 0) {
+    const byTmdb = memoryOverrides.get(String(tmdbId)) || memoryOverrides.get(`tmdb_${tmdbId}`)
+    if (byTmdb) return byTmdb
+  }
+  if (strippedNumeric) {
+    const byBare = memoryOverrides.get(strippedNumeric) || memoryOverrides.get(`tmdb_${strippedNumeric}`)
+    if (byBare) return byBare
   }
   return undefined
 }
@@ -271,7 +356,8 @@ export function applyOverridesToDetails(details: MediaDetailsDto): void {
   if (!details) return
   const tmdb = details.externalIds?.tmdb || (details as any).ids?.tmdb
   const kp = details.externalIds?.kp || (details as any).ids?.kp
-  const override = getOverride(details.id, tmdb, kp)
+  const mediaType = details.type === "tv" ? "tv" : details.type === "movie" ? "movie" : undefined
+  const override = getOverride(details.id, tmdb, kp, mediaType)
   if (!override) return
 
   const logoUrl = normalizeOverrideImageUrl(override.logoUrl)
@@ -317,11 +403,25 @@ export function applyOverridesToDetails(details: MediaDetailsDto): void {
   }
 }
 
+/**
+ * Shallow-clones only the top-level fields mutated by overrides (never deep-cloning
+ * cast/crew/similar/seasons/availablePosters via JSON.parse(JSON.stringify(...))).
+ */
+export function cloneDetailsWithOverrides(details: MediaDetailsDto): MediaDetailsDto {
+  const copy: MediaDetailsDto = {
+    ...details,
+    backdrops: details.backdrops ? [...details.backdrops] : undefined,
+  }
+  applyOverridesToDetails(copy)
+  return copy
+}
+
 export function applyOverridesToMedia(media: MediaDto): void {
   if (!media) return
   const tmdb = (media as any).tmdbId || (media as any).externalIds?.tmdb
   const kp = (media as any).kpId || (media as any).externalIds?.kp
-  const override = getOverride(media.id, tmdb, kp)
+  const mediaType = media.type === "tv" ? "tv" : media.type === "movie" ? "movie" : undefined
+  const override = getOverride(media.id, tmdb, kp, mediaType)
   if (!override) return
 
   const posterUrl = normalizeOverrideImageUrl(override.posterUrl)
@@ -353,6 +453,44 @@ export function applyOverridesToMediaResponse(response: any): void {
     for (const item of items) {
       applyOverridesToMedia(item)
     }
+  }
+}
+
+/**
+ * Returns a response view with overrides applied WITHOUT mutating cached `MediaResponse`
+ * or `MediaDto` objects in place (so deleted overrides never stick as ghosts in `listCache`).
+ */
+export function applyOverridesToMediaResponseCopy<T extends { items?: MediaDto[]; results?: MediaDto[] }>(
+  response: T
+): T {
+  if (!response) return response
+  const sourceItems = Array.isArray(response.results)
+    ? response.results
+    : Array.isArray(response.items)
+      ? response.items
+      : null
+  if (!sourceItems || sourceItems.length === 0 || memoryOverrides.size === 0) {
+    return response
+  }
+
+  let mutatedAny = false
+  const mappedItems = sourceItems.map((item) => {
+    const tmdb = (item as any).tmdbId || (item as any).externalIds?.tmdb
+    const kp = (item as any).kpId || (item as any).externalIds?.kp
+    const mediaType = item.type === "tv" ? "tv" : item.type === "movie" ? "movie" : undefined
+    const override = getOverride(item.id, tmdb, kp, mediaType)
+    if (!override) return item
+    mutatedAny = true
+    const copy: MediaDto = { ...item }
+    applyOverridesToMedia(copy)
+    return copy
+  })
+
+  if (!mutatedAny) return response
+  return {
+    ...response,
+    ...(response.results !== undefined ? { results: mappedItems } : {}),
+    ...(response.items !== undefined ? { items: mappedItems } : {}),
   }
 }
 

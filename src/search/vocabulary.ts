@@ -17,6 +17,11 @@ import { distanceBudget, normalizeText, osaDistance, searchKey } from "./text"
 export interface KnownTitle {
   title: string
   originalTitle?: string
+  /** Precomputed normalized comparison keys & tokens so scans never re-run Unicode NFKD/regexes per entry. */
+  titleKey: string
+  titleTokens: string[]
+  originalTitleKey?: string
+  originalTitleTokens?: string[]
   type: "movie" | "tv"
   id: string
   year?: number
@@ -43,9 +48,17 @@ export function rememberTitle(item: MediaDto): void {
   if (!title && !originalTitle) return
   const key = entryKey(type, item.id)
   const previous = vocabulary.get(key)
+  const rawTitle = item.title || item.name || item.originalTitle || ""
+  const rawOriginal = item.originalTitle || item.original_title || undefined
+  const titleKey = searchKey(rawTitle)
+  const originalTitleKey = rawOriginal ? searchKey(rawOriginal) : undefined
   vocabulary.set(key, {
-    title: item.title || item.name || item.originalTitle || "",
-    originalTitle: item.originalTitle || item.original_title || undefined,
+    title: rawTitle,
+    originalTitle: rawOriginal,
+    titleKey,
+    titleTokens: titleKey ? titleKey.split(" ") : [],
+    originalTitleKey: originalTitleKey || undefined,
+    originalTitleTokens: originalTitleKey ? originalTitleKey.split(" ") : undefined,
     type,
     id: String(item.id),
     year: item.year ?? previous?.year,
@@ -90,19 +103,22 @@ export function fuzzyTitleCandidates(query: string, limit = 3): VocabularyCandid
   let scanned = 0
   for (const entry of vocabulary.values()) {
     if (scanned++ > MAX_SCAN) break
-    const fields: Array<["title" | "originalTitle", string]> = [["title", entry.title]]
-    if (entry.originalTitle) fields.push(["originalTitle", entry.originalTitle])
-    for (const [field, value] of fields) {
-      const key = searchKey(value)
-      if (!key || key === needle) continue
-      if (Math.abs(key.length - needle.length) > budget) continue
+    const dedupe = `${entry.type}_${entry.id}`
+
+    const checkField = (field: "title" | "originalTitle", key: string | undefined) => {
+      if (!key || key === needle) return
+      if (Math.abs(key.length - needle.length) > budget) return
       const distance = osaDistance(needle, key, budget)
-      if (distance > budget) continue
-      const dedupe = `${entry.type}_${entry.id}`
+      if (distance > budget) return
       const existing = best.get(dedupe)
       if (!existing || distance < existing.distance) {
         best.set(dedupe, { entry, titleKey: key, distance, matchedField: field })
       }
+    }
+
+    checkField("title", entry.titleKey)
+    if (entry.originalTitleKey) {
+      checkField("originalTitle", entry.originalTitleKey)
     }
   }
 
@@ -131,35 +147,30 @@ export function dictionarySuggestions(
   const seen = new Set<string>()
   let scanned = 0
 
+  const scoreKey = (
+    key: string | undefined,
+    tokens: string[] | undefined,
+  ): { rank: number; matchedBy: "exact" | "prefix" | "substring" | "fuzzy" } | undefined => {
+    if (!key) return undefined
+    if (key === needle) return { rank: 0, matchedBy: "exact" }
+    if (key.startsWith(needle)) return { rank: 1, matchedBy: "prefix" }
+    if (tokens && tokens.some((token) => token.startsWith(needle))) return { rank: 2, matchedBy: "prefix" }
+    if (key.includes(needle)) return { rank: 3, matchedBy: "substring" }
+    if (budget > 0 && Math.abs(key.length - needle.length) <= budget) {
+      const distance = osaDistance(needle, key, budget)
+      if (distance <= budget) return { rank: 4 + distance, matchedBy: "fuzzy" }
+    }
+    return undefined
+  }
+
   for (const entry of vocabulary.values()) {
     if (scanned++ > MAX_SCAN) break
-    const candidates: string[] = [searchKey(entry.title)]
-    if (entry.originalTitle) candidates.push(searchKey(entry.originalTitle))
-    let best: { rank: number; matchedBy: "exact" | "prefix" | "substring" | "fuzzy" } | undefined
-    for (const key of candidates) {
-      if (!key) continue
-      let rank: number | undefined
-      let matchedBy: "exact" | "prefix" | "substring" | "fuzzy" = "substring"
-      if (key === needle) {
-        rank = 0
-        matchedBy = "exact"
-      } else if (key.startsWith(needle)) {
-        rank = 1
-        matchedBy = "prefix"
-      } else if (key.split(" ").some((token) => token.startsWith(needle))) {
-        rank = 2
-        matchedBy = "prefix"
-      } else if (key.includes(needle)) {
-        rank = 3
-        matchedBy = "substring"
-      } else if (budget > 0 && Math.abs(key.length - needle.length) <= budget) {
-        const distance = osaDistance(needle, key, budget)
-        if (distance <= budget) {
-          rank = 4 + distance
-          matchedBy = "fuzzy"
-        }
+    let best = scoreKey(entry.titleKey, entry.titleTokens)
+    if (entry.originalTitleKey && (!best || best.rank > 0)) {
+      const origScore = scoreKey(entry.originalTitleKey, entry.originalTitleTokens)
+      if (origScore && (!best || origScore.rank < best.rank)) {
+        best = origScore
       }
-      if (rank !== undefined && (!best || rank < best.rank)) best = { rank, matchedBy }
     }
     if (!best) continue
     const dedupe = entryKey(entry.type, entry.id)
@@ -175,7 +186,7 @@ export function dictionarySuggestions(
       if (popularityDiff !== 0) return popularityDiff
       const yearDiff = (b.entry.year || 0) - (a.entry.year || 0)
       if (yearDiff !== 0) return yearDiff
-      return searchKey(a.entry.title).localeCompare(searchKey(b.entry.title))
+      return a.entry.titleKey.localeCompare(b.entry.titleKey)
     })
     .slice(0, Math.max(0, limit))
 }

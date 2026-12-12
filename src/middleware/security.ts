@@ -1,27 +1,160 @@
 import type { Context, Next } from "hono"
-import { createRemoteJWKSet, jwtVerify } from "jose"
+import {
+  createLocalJWKSet,
+  errors as joseErrors,
+  jwtVerify,
+  type JSONWebKeySet,
+  type JWTVerifyGetKey,
+} from "jose"
 import { LRUCache } from "lru-cache"
 import { config } from "../config"
 
-// Google Public JWKS for Firebase ID Tokens.
-// FIREBASE_JWKS_URL exists only so a preview/testing environment can point at its own
-// identity provider. Verification itself never changes: the signature, issuer and
-// audience are always checked, and production keeps the Google JWKS default.
-const JWKS_URL = new URL(
-  process.env.FIREBASE_JWKS_URL ||
-    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
-)
-const googleJwks = createRemoteJWKSet(JWKS_URL, {
-  cacheMaxAge: 6 * 60 * 60 * 1000, // 6 hours
-})
+const DEFAULT_JWKS_URL =
+  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
+const JWKS_FRESH_MS = 6 * 60 * 60 * 1000 // 6 hours
+const JWKS_COOLDOWN_MS = 30 * 1000 // 30 seconds between forced reloads / failed retries
+const JWKS_FETCH_TIMEOUT_MS = 5000
+
+class JwksUnavailableError extends Error {
+  constructor(message = "JWKS temporarily unavailable") {
+    super(message)
+    this.name = "JwksUnavailableError"
+  }
+}
+
+interface CachedJwksState {
+  url: string
+  local: ReturnType<typeof createLocalJWKSet>
+  fetchedAt: number
+}
+
+let cachedJwks: CachedJwksState | null = null
+let inFlightJwksReload: Promise<void> | null = null
+let lastJwksFailureAt = 0
+
+function resolveJwksUrl(): string {
+  return (process.env.FIREBASE_JWKS_URL || "").trim() || DEFAULT_JWKS_URL
+}
+
+async function fetchAndStoreJwks(url: string): Promise<void> {
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json, application/jwk-set+json" },
+      signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS),
+    })
+    if (!res.ok) {
+      throw new JwksUnavailableError(`JWKS HTTP ${res.status}`)
+    }
+    const json = (await res.json()) as JSONWebKeySet
+    if (!json || !Array.isArray(json.keys) || json.keys.length === 0) {
+      throw new JwksUnavailableError("JWKS payload invalid")
+    }
+    cachedJwks = {
+      url,
+      local: createLocalJWKSet(json),
+      fetchedAt: Date.now(),
+    }
+    lastJwksFailureAt = 0
+  } catch (err) {
+    lastJwksFailureAt = Date.now()
+    if (err instanceof JwksUnavailableError) throw err
+    throw new JwksUnavailableError("JWKS fetch failed")
+  }
+}
+
+function reloadJwks(url: string): Promise<void> {
+  if (!inFlightJwksReload) {
+    inFlightJwksReload = fetchAndStoreJwks(url).finally(() => {
+      inFlightJwksReload = null
+    })
+  }
+  return inFlightJwksReload
+}
+
+/**
+ * Stale-while-revalidate + stale-if-error JWKSet resolver.
+ * Never fails all authenticated users with 401 when Google's JWKS endpoint
+ * has a transient blip after cacheMaxAge: cached keys continue verifying
+ * while a background refresh runs, and cold/rotation upstream failures raise
+ * JwksUnavailableError (mapped to HTTP 503, never 401).
+ */
+const googleJwksResolver: JWTVerifyGetKey = async (protectedHeader, token) => {
+  const url = resolveJwksUrl()
+  const now = Date.now()
+
+  if (!cachedJwks || cachedJwks.url !== url) {
+    await reloadJwks(url)
+  } else if (
+    now - cachedJwks.fetchedAt >= JWKS_FRESH_MS &&
+    !inFlightJwksReload &&
+    now - lastJwksFailureAt >= JWKS_COOLDOWN_MS
+  ) {
+    // Non-blocking SWR refresh; keep serving verified requests with existing keys
+    void reloadJwks(url).catch(() => {})
+  }
+
+  const active = cachedJwks
+  if (!active || active.url !== url) {
+    throw new JwksUnavailableError("JWKS not loaded")
+  }
+
+  try {
+    return await active.local(protectedHeader, token)
+  } catch (err) {
+    const isMissingKey =
+      err instanceof joseErrors.JWKSNoMatchingKey ||
+      (err as any)?.code === "ERR_JWKS_NO_MATCHING_KEY"
+    if (isMissingKey) {
+      const checkNow = Date.now()
+      if (checkNow - active.fetchedAt >= JWKS_COOLDOWN_MS) {
+        if (checkNow - lastJwksFailureAt >= JWKS_COOLDOWN_MS) {
+          await reloadJwks(url)
+          if (cachedJwks && cachedJwks.url === url) {
+            return await cachedJwks.local(protectedHeader, token)
+          }
+        } else if (lastJwksFailureAt > 0 && active.fetchedAt < lastJwksFailureAt) {
+          // A recent JWKS reload failed (cooldown active), so we cannot tell whether this
+          // kid is a newly rotated valid key — return 503 instead of a false 401.
+          throw new JwksUnavailableError("JWKS refresh temporarily unavailable")
+        }
+      }
+    }
+    throw err
+  }
+}
 
 // Short-lived per-UID ban cache synced from Firebase RTDB (/users/{uid}/isBanned).
-// Fail-open on network timeouts so transient RTDB latency never blocks valid users.
+// Fail-open with a 30s backoff + circuit breaker so transient RTDB latency never
+// stalls every authenticated request by 1.5s.
+const BAN_CACHE_TTL_MS = 60 * 1000
+const BAN_FAILURE_BACKOFF_MS = 30 * 1000
+const RTDB_CIRCUIT_THRESHOLD = 3
+const RTDB_CIRCUIT_OPEN_MS = 20 * 1000
+
 const banStatusCache = new LRUCache<string, boolean>({
   max: 2000,
-  ttl: 60 * 1000, // 60 seconds
+  ttl: BAN_CACHE_TTL_MS,
 })
 const inFlightBanChecks = new Map<string, Promise<boolean>>()
+let rtdbConsecutiveFailures = 0
+let rtdbCircuitOpenUntil = 0
+
+export function resetSecurityStateForTesting(): void {
+  cachedJwks = null
+  inFlightJwksReload = null
+  lastJwksFailureAt = 0
+  banStatusCache.clear()
+  inFlightBanChecks.clear()
+  rtdbConsecutiveFailures = 0
+  rtdbCircuitOpenUntil = 0
+}
+
+export function ageJwksCacheForTesting(fetchedAtMs: number): void {
+  if (cachedJwks) {
+    cachedJwks.fetchedAt = fetchedAtMs
+  }
+}
 
 async function isUserBanned(uid: string, idToken: string): Promise<boolean> {
   // Skip live RTDB lookup in local mock/test environments with custom JWKS
@@ -29,6 +162,11 @@ async function isUserBanned(uid: string, idToken: string): Promise<boolean> {
 
   const cached = banStatusCache.get(uid)
   if (cached !== undefined) return cached
+
+  if (Date.now() < rtdbCircuitOpenUntil) {
+    banStatusCache.set(uid, false, { ttl: BAN_FAILURE_BACKOFF_MS })
+    return false
+  }
 
   const existing = inFlightBanChecks.get(uid)
   if (existing) return existing
@@ -40,12 +178,25 @@ async function isUserBanned(uid: string, idToken: string): Promise<boolean> {
         headers: { Accept: "application/json" },
         signal: AbortSignal.timeout(1500),
       })
-      if (!res.ok) return false
+      if (!res.ok) {
+        rtdbConsecutiveFailures += 1
+        if (rtdbConsecutiveFailures >= RTDB_CIRCUIT_THRESHOLD) {
+          rtdbCircuitOpenUntil = Date.now() + RTDB_CIRCUIT_OPEN_MS
+        }
+        banStatusCache.set(uid, false, { ttl: BAN_FAILURE_BACKOFF_MS })
+        return false
+      }
       const text = (await res.text()).trim()
       const banned = text === "true"
-      banStatusCache.set(uid, banned)
+      rtdbConsecutiveFailures = 0
+      banStatusCache.set(uid, banned, { ttl: BAN_CACHE_TTL_MS })
       return banned
     } catch {
+      rtdbConsecutiveFailures += 1
+      if (rtdbConsecutiveFailures >= RTDB_CIRCUIT_THRESHOLD) {
+        rtdbCircuitOpenUntil = Date.now() + RTDB_CIRCUIT_OPEN_MS
+      }
+      banStatusCache.set(uid, false, { ttl: BAN_FAILURE_BACKOFF_MS })
       return false
     } finally {
       inFlightBanChecks.delete(uid)
@@ -60,7 +211,7 @@ async function isUserBanned(uid: string, idToken: string): Promise<boolean> {
  * Pure Zero-Static-Secrets Security Middleware:
  * 1. Requires a cryptographically valid Firebase ID token (RS256, Google JWKS) on every /api route.
  *    The token is per-user, short-lived (~1h), refreshed automatically by the client, and revocable.
- * 2. Enforces /users/{uid}/isBanned (cached 60s) so banned accounts cannot call API or stream endpoints.
+ * 2. Enforces /users/{uid}/isBanned (cached 60s, fail-open backoff 30s) so banned accounts cannot call API or stream endpoints.
  * 3. Server-side admin guard: mutating artwork overrides requires a UID whitelisted in ADMIN_UIDS.
  */
 export async function securityMiddleware(c: Context, next: Next): Promise<void | Response> {
@@ -89,7 +240,7 @@ export async function securityMiddleware(c: Context, next: Next): Promise<void |
   const idToken = authHeader.slice(7).trim()
   let uid: string | undefined
   try {
-    const { payload } = await jwtVerify(idToken, googleJwks, {
+    const { payload } = await jwtVerify(idToken, googleJwksResolver, {
       issuer: `https://securetoken.google.com/${config.firebaseProjectId}`,
       audience: config.firebaseProjectId,
     })
@@ -97,8 +248,15 @@ export async function securityMiddleware(c: Context, next: Next): Promise<void |
     c.set("authToken", idToken)
     uid = typeof payload.sub === "string" ? payload.sub : undefined
   } catch (err: any) {
+    if (err instanceof JwksUnavailableError) {
+      c.header("Retry-After", "5")
+      return c.json(
+        { status: "error", message: "Authentication service temporarily unavailable. Please retry." },
+        503
+      )
+    }
     return c.json(
-      { status: "error", message: `Unauthorized: Invalid Firebase token (${err?.message || "verification failed"}).` },
+      { status: "error", message: "Unauthorized: Invalid or expired token." },
       401
     )
   }

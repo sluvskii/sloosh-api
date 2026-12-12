@@ -77,6 +77,11 @@ async function shutdown(signal: string) {
   try {
     await new Promise<void>((resolve) => {
       server.close(() => resolve())
+      // Close idle HTTP/1.1 keep-alive sockets immediately (e.g. Caddy upstream pool)
+      // so graceful shutdown completes in milliseconds instead of hitting the 10s forced exit.
+      if (typeof (server as any).closeIdleConnections === "function") {
+        ;(server as any).closeIdleConnections()
+      }
     })
     await Promise.all([
       redisBundle?.close().catch(() => {}),

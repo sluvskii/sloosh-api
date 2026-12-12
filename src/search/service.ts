@@ -172,9 +172,10 @@ function toSearchError(err: unknown): SearchExecution {
   const aborted = (err as any)?.name === "AbortError" || (err as any)?.name === "TimeoutError"
   const status = err instanceof TmdbHttpError ? 502 : aborted ? 504 : 502
   const code = aborted ? "upstream_timeout" : "upstream_error"
+  // Never leak raw upstream provider names ("TMDB") or internal paths in user-facing responses.
   const message = aborted
     ? "Каталог не ответил вовремя. Это не пустой результат — повторите запрос."
-    : `Каталог недоступен: ${(err as any)?.message || "unknown upstream error"}. Это не пустой результат.`
+    : "Каталог временно недоступен. Это не пустой результат — повторите запрос."
   return {
     status,
     error: { status: "error", code, message },
@@ -535,6 +536,9 @@ function envelopeForDiscover(query: NormalizedSearchQuery, outcome: DiscoverOutc
   }
 }
 
+const inFlightSearches = new Map<string, Promise<SearchExecution>>()
+const inFlightSuggestions = new Map<string, Promise<SuggestionExecution>>()
+
 export async function executeSearch(raw: Record<string, string | undefined>, context: ExecutionContext = {}): Promise<SearchExecution> {
   let query: NormalizedSearchQuery
   try {
@@ -567,26 +571,45 @@ export async function executeSearch(raw: Record<string, string | undefined>, con
       headers: baseHeaders(),
     }
   }
+
+  if (!context.signal) {
+    const existing = inFlightSearches.get(key)
+    if (existing) {
+      return existing
+    }
+  }
+
   recordCacheMiss()
 
-  try {
-    await fetchRemoteOverridesIfNeeded()
-    let data: SearchResponseData
-    if (query.isTitleSearch) {
-      const outcome = await runTitleSearch(query, context)
-      data = envelopeForTitleSearch(query, outcome, "miss")
-    } else {
-      const outcome = await runDiscover(query, context)
-      data = envelopeForDiscover(query, outcome, "miss")
-    }
+  const run = (async (): Promise<SearchExecution> => {
+    try {
+      await fetchRemoteOverridesIfNeeded()
+      let data: SearchResponseData
+      if (query.isTitleSearch) {
+        const outcome = await runTitleSearch(query, context)
+        data = envelopeForTitleSearch(query, outcome, "miss")
+      } else {
+        const outcome = await runDiscover(query, context)
+        data = envelopeForDiscover(query, outcome, "miss")
+      }
 
-    const ttlMs = ttlForResultCount(data.results.length)
-    searchCache.set(key, data, { ttl: ttlMs })
-    recordCacheStore()
-    return { status: 200, data, cache: "miss", ttlMs, headers: baseHeaders() }
-  } catch (err) {
-    return toSearchError(err)
+      const ttlMs = ttlForResultCount(data.results.length)
+      searchCache.set(key, data, { ttl: ttlMs })
+      recordCacheStore()
+      return { status: 200, data, cache: "miss", ttlMs, headers: baseHeaders() }
+    } catch (err) {
+      return toSearchError(err)
+    } finally {
+      if (!context.signal) {
+        inFlightSearches.delete(key)
+      }
+    }
+  })()
+
+  if (!context.signal) {
+    inFlightSearches.set(key, run)
   }
+  return run
 }
 
 // ---------------------------------------------------------------------------
@@ -650,73 +673,93 @@ export async function executeSuggestions(
     return { status: 200, data: cached, cache: "hit", headers: baseHeaders() }
   }
 
-  let source: SuggestionData["source"] = "dictionary"
-  let items = dictionarySuggestions(text, limit * 2)
-  if (items.length < limit && searchKey(text).length >= 2) {
-    try {
-      const upstream = await fetchUpstreamPage(
-        { branch: "movie", endpoint: "/search/multi", params: { query: text, page: "1", include_adult: "false" }, disclosures: [] },
-        { signal: context.signal },
-      )
-      rememberTitles(upstream.items)
-      items = dictionarySuggestions(text, limit * 2)
-      source = "dictionary+upstream"
-    } catch {
-      // Suggestions degrade to the local dictionary; the search endpoint is the
-      // source of truth for availability, so a failure here is not an error.
+  if (!context.signal) {
+    const existing = inFlightSuggestions.get(cacheKey)
+    if (existing) {
+      return existing
     }
   }
 
-  const exact = items.find((entry) => entry.matchedBy === "exact")
-  const suggestions: SuggestionItem[] = items.slice(0, limit).map(({ entry, matchedBy }) => ({
-    id: entry.id,
-    type: entry.type,
-    title: entry.title,
-    originalTitle: entry.originalTitle,
-    year: entry.year,
-    rating: entry.rating,
-    poster: entry.poster,
-    matchedBy,
-  }))
+  const run = (async (): Promise<SuggestionExecution> => {
+    try {
+      let source: SuggestionData["source"] = "dictionary"
+      let items = dictionarySuggestions(text, limit * 2)
+      if (items.length < limit && searchKey(text).length >= 2) {
+        try {
+          const upstream = await fetchUpstreamPage(
+            { branch: "movie", endpoint: "/search/multi", params: { query: text, page: "1", include_adult: "false" }, disclosures: [] },
+            { signal: context.signal },
+          )
+          rememberTitles(upstream.items)
+          items = dictionarySuggestions(text, limit * 2)
+          source = "dictionary+upstream"
+        } catch {
+          // Suggestions degrade to the local dictionary; the search endpoint is the
+          // source of truth for availability, so a failure here is not an error.
+        }
+      }
 
-  // Guesses are only useful when the query itself did not produce real matches.
-  const hasRealMatch = items.some((entry) => entry.matchedBy === "exact" || entry.matchedBy === "prefix" || entry.matchedBy === "substring")
-  const corrections = (hasRealMatch ? [] : suggestedCorrections(text, 3)).map((candidate) => ({
-    query: candidate.query,
-    kind: candidate.kind,
-    confidence: candidate.confidence,
-    reason: candidate.reason,
-  }))
+      const exact = items.find((entry) => entry.matchedBy === "exact")
+      const suggestions: SuggestionItem[] = items.slice(0, limit).map(({ entry, matchedBy }) => ({
+        id: entry.id,
+        type: entry.type,
+        title: entry.title,
+        originalTitle: entry.originalTitle,
+        year: entry.year,
+        rating: entry.rating,
+        poster: entry.poster,
+        matchedBy,
+      }))
 
-  // Typo corrections benefit from titles seen upstream in this very request.
-  if (corrections.length === 0 && !hasRealMatch) {
-    for (const candidate of fuzzyTitleCandidates(text, 1)) {
-      const value = candidate.entry.title
-      if (searchKey(value) !== searchKey(text)) {
-        corrections.push({
-          query: value,
-          kind: "typo",
-          confidence: "medium",
-          reason: `Возможно, вы искали «${value}»`,
-        })
-        break
+      // Guesses are only useful when the query itself did not produce real matches.
+      const hasRealMatch = items.some((entry) => entry.matchedBy === "exact" || entry.matchedBy === "prefix" || entry.matchedBy === "substring")
+      const corrections = (hasRealMatch ? [] : suggestedCorrections(text, 3)).map((candidate) => ({
+        query: candidate.query,
+        kind: candidate.kind,
+        confidence: candidate.confidence,
+        reason: candidate.reason,
+      }))
+
+      // Typo corrections benefit from titles seen upstream in this very request.
+      if (corrections.length === 0 && !hasRealMatch) {
+        for (const candidate of fuzzyTitleCandidates(text, 1)) {
+          const value = candidate.entry.title
+          if (searchKey(value) !== searchKey(text)) {
+            corrections.push({
+              query: value,
+              kind: "typo",
+              confidence: "medium",
+              reason: `Возможно, вы искали «${value}»`,
+            })
+            break
+          }
+        }
+      }
+
+      const data: SuggestionData = {
+        query: {
+          raw: text,
+          resolved: exact ? exact.entry.title : text,
+          corrections,
+        },
+        suggestions,
+        source,
+        contractVersion: SEARCH_CONTRACT_VERSION,
+      }
+
+      suggestionCache.set(cacheKey, data, { ttl: SEARCH_CACHE_TTL.suggestionMs })
+      return { status: 200, data, cache: "miss", headers: baseHeaders() }
+    } finally {
+      if (!context.signal) {
+        inFlightSuggestions.delete(cacheKey)
       }
     }
-  }
+  })()
 
-  const data: SuggestionData = {
-    query: {
-      raw: text,
-      resolved: exact ? exact.entry.title : text,
-      corrections,
-    },
-    suggestions,
-    source,
-    contractVersion: SEARCH_CONTRACT_VERSION,
+  if (!context.signal) {
+    inFlightSuggestions.set(cacheKey, run)
   }
-
-  suggestionCache.set(cacheKey, data, { ttl: SEARCH_CACHE_TTL.suggestionMs })
-  return { status: 200, data, cache: "miss", headers: baseHeaders() }
+  return run
 }
 
 export const SEARCH_LIMITS = {

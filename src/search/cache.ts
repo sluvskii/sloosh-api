@@ -1,4 +1,5 @@
 import { LRUCache } from "lru-cache"
+import { estimateObjectBytes } from "../services/cache"
 import { SEARCH_CONTRACT_VERSION, type NormalizedSearchQuery } from "./contract"
 
 /**
@@ -17,11 +18,19 @@ export const SEARCH_CACHE_TTL = {
   suggestionMs: 10 * 60 * 1000,
 }
 
-export const SEARCH_CACHE_MAX = 1000
+export const SEARCH_CACHE_MAX = 500
 export const SUGGESTION_CACHE_MAX = 500
 
-export const searchCache = new LRUCache<string, any>({ max: SEARCH_CACHE_MAX })
-export const suggestionCache = new LRUCache<string, any>({ max: SUGGESTION_CACHE_MAX })
+export const searchCache = new LRUCache<string, any>({
+  max: SEARCH_CACHE_MAX,
+  maxSize: 12 * 1024 * 1024, // 12 MB cap
+  sizeCalculation: (v) => Math.max(128, estimateObjectBytes(v)),
+})
+export const suggestionCache = new LRUCache<string, any>({
+  max: SUGGESTION_CACHE_MAX,
+  maxSize: 2 * 1024 * 1024, // 2 MB cap
+  sizeCalculation: (v) => Math.max(128, estimateObjectBytes(v)),
+})
 
 const stats = { hits: 0, misses: 0, stores: 0 }
 

@@ -4,6 +4,10 @@
 	# HTTP/2 over TLS 1.3 + TCP BBR multiplexes reliably without UDP drops.
 	servers {
 		protocols h1 h2
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
 	}
 }
 
@@ -17,12 +21,19 @@ api.slooshapp.ru {
 	}
 
 	reverse_proxy api:3000 {
+		header_up -CF-Connecting-IP
+		header_up -X-Vercel-Forwarded-For
 		header_up X-Real-IP {remote_host}
 		header_up X-Forwarded-For {remote_host}
 		header_up X-Forwarded-Proto {scheme}
-		health_uri /health
-		health_interval 15s
-		health_timeout 5s
+		lb_try_duration 6s
+		lb_try_interval 250ms
+		transport http {
+			dial_timeout 3s
+			response_header_timeout 20s
+			keepalive 90s
+			keepalive_idle_conns 128
+		}
 	}
 }
 
@@ -38,7 +49,19 @@ slooshapp.ru {
 	@health path /health /endpoint.json
 	handle @health {
 		reverse_proxy api:3000 {
+			header_up -CF-Connecting-IP
+			header_up -X-Vercel-Forwarded-For
 			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			lb_try_duration 6s
+			lb_try_interval 250ms
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 20s
+				keepalive 90s
+				keepalive_idle_conns 128
+			}
 		}
 	}
 
@@ -51,7 +74,13 @@ slooshapp.ru {
 :80 {
 	@ip_health path /health
 	handle @ip_health {
-		reverse_proxy api:3000
+		reverse_proxy api:3000 {
+			header_up -CF-Connecting-IP
+			header_up -X-Vercel-Forwarded-For
+			header_up X-Real-IP {remote_host}
+			lb_try_duration 6s
+			lb_try_interval 250ms
+		}
 	}
 	handle {
 		respond "sloosh gateway" 200

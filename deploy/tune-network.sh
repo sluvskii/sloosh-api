@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Persistent VPS network tuning for Russian ISP PPPoE (MTU 1480/1492) & LTE/5G links.
-# Prevents PMTU blackholes on TLS 1.3 / large images and activates BBR FQ pacing on eth0.
+# Persistent VPS network & kernel tuning for Russian ISP PPPoE (MTU 1480/1492) & LTE/5G links.
+# Prevents PMTU blackholes on TLS 1.3 / large images, activates BBR FQ pacing on eth0,
+# sizes TCP accept/SYN queues for burst traffic, and enables memory overcommit for Redis.
 set -euo pipefail
 
 cat <<'EOF' > /etc/sysctl.d/99-sloosh-network.conf
@@ -13,6 +14,13 @@ net.ipv4.tcp_rmem = 4096 131072 16777216
 net.ipv4.tcp_wmem = 4096 65536 16777216
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
+net.core.somaxconn = 4096
+net.core.netdev_max_backlog = 4096
+net.ipv4.tcp_max_syn_backlog = 4096
+net.ipv4.tcp_fin_timeout = 30
+net.ipv4.ip_local_port_range = 10240 65535
+vm.overcommit_memory = 1
+vm.swappiness = 10
 EOF
 sysctl --system >/dev/null
 
