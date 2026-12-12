@@ -1,6 +1,8 @@
 import type { IncomingMessage } from "node:http"
 import type { Duplex } from "node:stream"
+import { LRUCache } from "lru-cache"
 import { WebSocket, WebSocketServer } from "ws"
+import { config } from "../config"
 import { verifyFirebaseIdToken } from "../middleware/security"
 import { ensureWarmSwipeCandidates, getWarmSwipeCandidates } from "../services/prewarmer"
 import { getRuntimeAdapters } from "../services/runtimeAdapters"
@@ -31,6 +33,8 @@ const MAX_CHANNEL_SUBSCRIPTIONS = 60
 interface SocketState {
   id: string
   uid: string
+  isAdmin: boolean
+  idToken: string
   ws: WebSocket
   connectedAtMs: number
   lastPongAtMs: number
@@ -51,6 +55,7 @@ export interface WsHubStats {
 export interface WsHubOptions {
   appFetch?: (request: Request) => Promise<Response>
   verifyToken?: typeof verifyFirebaseIdToken
+  verifyChannelOwner?: (channelId: string, uid: string, isAdmin: boolean, idToken: string) => Promise<boolean>
   offlineGraceMs?: number
   heartbeatIntervalMs?: number
 }
@@ -103,6 +108,12 @@ export class SlooshWebSocketHub {
   private readonly wss: WebSocketServer
   private readonly appFetch?: (request: Request) => Promise<Response>
   private readonly verifyToken: typeof verifyFirebaseIdToken
+  private readonly customVerifyChannelOwner?: (
+    channelId: string,
+    uid: string,
+    isAdmin: boolean,
+    idToken: string
+  ) => Promise<boolean>
   private readonly offlineGraceMs: number
   private readonly heartbeatIntervalMs: number
 
@@ -112,7 +123,8 @@ export class SlooshWebSocketHub {
   private readonly channelSubscribers = new Map<string, Set<SocketState>>()
   private readonly watchPartySockets = new Map<string, Set<SocketState>>()
   private readonly watchPartyRooms = new Map<string, WatchPartyRoomState>()
-  private readonly presenceMemory = new Map<string, PresenceStatusPayload>()
+  private readonly presenceMemory = new LRUCache<string, PresenceStatusPayload>({ max: 5000 })
+  private readonly channelOwnerCache = new LRUCache<string, string>({ max: 2000, ttl: 60_000 })
   private readonly offlineTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
@@ -122,6 +134,7 @@ export class SlooshWebSocketHub {
   constructor(options: WsHubOptions = {}) {
     this.appFetch = options.appFetch
     this.verifyToken = options.verifyToken ?? verifyFirebaseIdToken
+    this.customVerifyChannelOwner = options.verifyChannelOwner
     this.offlineGraceMs = options.offlineGraceMs ?? OFFLINE_GRACE_MS
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS
 
@@ -189,15 +202,17 @@ export class SlooshWebSocketHub {
     if (this.closed || socket.destroyed) return
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {
-      this.attachClient(ws, verified.uid)
+      this.attachClient(ws, verified.uid, verified.isAdmin, token)
     })
   }
 
-  private attachClient(ws: WebSocket, uid: string): void {
+  private attachClient(ws: WebSocket, uid: string, isAdmin: boolean, idToken: string): void {
     const now = Date.now()
     const client: SocketState = {
       id: `ws_${++this.socketSeq}_${now.toString(36)}`,
       uid,
+      isAdmin,
+      idToken,
       ws,
       connectedAtMs: now,
       lastPongAtMs: now,
@@ -328,6 +343,12 @@ export class SlooshWebSocketHub {
         } catch {
           // Ignore write errors during shutdown
         }
+      }
+    }
+    for (const [partyId, room] of this.watchPartyRooms) {
+      const hasLiveSockets = (this.watchPartySockets.get(partyId)?.size ?? 0) > 0
+      if (!hasLiveSockets && now - room.updatedAtMs > WATCH_PARTY_TTL_SEC * 1000) {
+        this.watchPartyRooms.delete(partyId)
       }
     }
   }
@@ -647,7 +668,7 @@ export class SlooshWebSocketHub {
       case "chat:typing": {
         const chatId = sanitizeSafeId(msg.chatId, 260)
         const peerUid = sanitizeSafeId(msg.peerUid, 128)
-        if (!chatId || !peerUid || !isValidDmChatId(chatId, client.uid, peerUid)) return
+        if (!chatId || !peerUid || peerUid === client.uid || !isValidDmChatId(chatId, client.uid, peerUid)) return
         const payload = {
           type: "chat:typing",
           chatId,
@@ -662,9 +683,32 @@ export class SlooshWebSocketHub {
       case "chat:event": {
         const chatId = sanitizeSafeId(msg.chatId, 260)
         const peerUid = sanitizeSafeId(msg.peerUid, 128)
-        if (!chatId || !peerUid || !isValidDmChatId(chatId, client.uid, peerUid)) return
+        if (!chatId || !peerUid || peerUid === client.uid || !isValidDmChatId(chatId, client.uid, peerUid)) return
         const allowedActions = new Set(["message", "edit", "delete", "reaction", "read"])
         if (!allowedActions.has(msg.action)) return
+
+        const messageId = sanitizeSafeId(msg.messageId, 128) ?? undefined
+        let validatedMessage: Record<string, unknown> | undefined
+        if (msg.action === "message" || msg.action === "edit") {
+          if (!msg.message || typeof msg.message !== "object" || Array.isArray(msg.message)) return
+          const msgObj = msg.message as Record<string, unknown>
+          if (typeof msgObj.senderId === "string" && msgObj.senderId !== client.uid) {
+            this.sendJson(client, { type: "error", code: "forbidden_sender", message: "Sender mismatch" })
+            return
+          }
+          if (typeof msgObj.receiverId === "string" && msgObj.receiverId !== peerUid) {
+            return
+          }
+          if (messageId && typeof msgObj.id === "string" && msgObj.id !== messageId) {
+            return
+          }
+          validatedMessage = {
+            ...msgObj,
+            senderId: client.uid,
+            receiverId: peerUid,
+            ...(messageId ? { id: messageId } : {}),
+          }
+        }
 
         const payload = {
           type: "chat:event",
@@ -672,8 +716,8 @@ export class SlooshWebSocketHub {
           senderUid: client.uid,
           peerUid,
           action: msg.action,
-          messageId: sanitizeSafeId(msg.messageId, 128) ?? undefined,
-          message: msg.message && typeof msg.message === "object" ? msg.message : undefined,
+          messageId,
+          message: validatedMessage,
           reactions: msg.reactions && typeof msg.reactions === "object" ? msg.reactions : undefined,
           emoji: msg.emoji === undefined ? undefined : sanitizeReactionEmoji(msg.emoji) ?? "",
           readUpToMs: typeof msg.readUpToMs === "number" ? msg.readUpToMs : undefined,
@@ -724,8 +768,28 @@ export class SlooshWebSocketHub {
         const allowedActions = new Set(["post", "edit", "delete", "pin", "reaction"])
         if (!channelId || !postId || !allowedActions.has(msg.action)) return
 
+        if (msg.action !== "reaction") {
+          const isOwner = await this.isChannelOwner(channelId, client)
+          if (!isOwner) {
+            this.sendJson(client, {
+              type: "error",
+              code: "forbidden_channel",
+              message: "Only channel owner can publish or modify posts",
+            })
+            return
+          }
+        }
+
         const subs = this.channelSubscribers.get(channelId)
         if (!subs || subs.size === 0) return
+
+        const postObj =
+          (msg.action === "post" || msg.action === "edit") &&
+          msg.post &&
+          typeof msg.post === "object" &&
+          !Array.isArray(msg.post)
+            ? { ...(msg.post as Record<string, unknown>), id: postId, channelId }
+            : undefined
 
         const payload = {
           type: "channel:event",
@@ -733,7 +797,7 @@ export class SlooshWebSocketHub {
           postId,
           action: msg.action,
           actorUid: client.uid,
-          post: msg.post && typeof msg.post === "object" ? msg.post : undefined,
+          post: postObj,
           emoji: msg.emoji === undefined ? undefined : sanitizeReactionEmoji(msg.emoji) ?? "",
           serverNowMs: Date.now(),
         }
@@ -754,12 +818,19 @@ export class SlooshWebSocketHub {
           return
         }
 
+        const existing = await this.loadWatchPartyRoom(partyId)
+        if (existing && existing.status === "active" && existing.hostUid !== client.uid) {
+          this.sendJson(client, { type: "error", code: "forbidden_wp", message: "Watch party already exists" })
+          return
+        }
+
         if (client.watchPartyId && client.watchPartyId !== partyId) {
           await this.removeSocketFromWatchParty(client, client.watchPartyId, false)
         }
 
         const now = Date.now()
         const guestUid = sanitizeSafeId(msg.guestUid, 128)
+        const swipePartyId = sanitizeSafeId(msg.swipePartyId, 96)
         const hostName = sanitizeShortString(msg.hostName, 80) || "Участник"
         const allowedUids = guestUid && guestUid !== client.uid ? [client.uid, guestUid] : [client.uid]
 
@@ -813,6 +884,31 @@ export class SlooshWebSocketHub {
           serverNowMs: now,
         })
 
+        if (swipePartyId) {
+          const swipeRoom = await this.loadWatchPartyRoom(swipePartyId)
+          if (
+            swipeRoom &&
+            swipeRoom.status === "active" &&
+            swipeRoom.swipe &&
+            (swipeRoom.hostUid === client.uid || swipeRoom.allowedUids.includes(client.uid))
+          ) {
+            swipeRoom.swipe.launchedPartyId = partyId
+            swipeRoom.updatedAtMs = now
+            await this.saveWatchPartyRoom(swipeRoom)
+            this.sendToWatchParty(
+              swipePartyId,
+              {
+                type: "wp:swipe:launched",
+                swipePartyId,
+                watchPartyId: partyId,
+                launchedByUid: client.uid,
+                serverNowMs: now,
+              },
+              client.id
+            )
+          }
+        }
+
         if (guestUid && guestUid !== client.uid) {
           this.sendToUid(guestUid, {
             type: "wp:invite",
@@ -839,7 +935,15 @@ export class SlooshWebSocketHub {
         if (!partyId) return
 
         const room = await this.loadWatchPartyRoom(partyId)
-        if (!room || room.status === "closed") {
+        if (!room) {
+          this.sendJson(client, {
+            type: "wp:not_found",
+            partyId,
+            serverNowMs: Date.now(),
+          })
+          return
+        }
+        if (room.status === "closed") {
           this.sendJson(client, {
             type: "wp:closed",
             partyId,
@@ -1028,6 +1132,12 @@ export class SlooshWebSocketHub {
         const partyId = sanitizeSafeId(msg.partyId, 96)
         if (!partyId) return
 
+        const existing = await this.loadWatchPartyRoom(partyId)
+        if (existing && existing.status === "active" && existing.hostUid !== client.uid) {
+          this.sendJson(client, { type: "error", code: "forbidden_wp", message: "Swipe room already exists" })
+          return
+        }
+
         const category =
           msg.category === "movie" || msg.category === "tv" || msg.category === "anime"
             ? msg.category
@@ -1117,7 +1227,11 @@ export class SlooshWebSocketHub {
         const partyId = sanitizeSafeId(msg.partyId, 96)
         if (!partyId) return
         const room = await this.loadWatchPartyRoom(partyId)
-        if (!room || room.status === "closed" || !room.swipe) {
+        if (!room || !room.swipe) {
+          this.sendJson(client, { type: "wp:not_found", partyId, serverNowMs: Date.now() })
+          return
+        }
+        if (room.status === "closed") {
           this.sendJson(client, { type: "wp:closed", partyId, serverNowMs: Date.now() })
           return
         }
@@ -1300,6 +1414,36 @@ export class SlooshWebSocketHub {
     await new Promise<void>((resolve) => {
       this.wss.close(() => resolve())
     })
+  }
+
+  private async isChannelOwner(channelId: string, client: SocketState): Promise<boolean> {
+    if (client.isAdmin) return true
+    if (this.customVerifyChannelOwner) {
+      return this.customVerifyChannelOwner(channelId, client.uid, client.isAdmin, client.idToken)
+    }
+    const cachedOwner = this.channelOwnerCache.get(channelId)
+    if (cachedOwner !== undefined) {
+      return cachedOwner === client.uid
+    }
+    if (process.env.FIREBASE_JWKS_URL) {
+      return false
+    }
+    try {
+      const url = `https://${config.firebaseProjectId}-default-rtdb.firebaseio.com/channels/${encodeURIComponent(
+        channelId
+      )}/ownerId.json?auth=${encodeURIComponent(client.idToken)}`
+      const res = await fetch(url, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(1500),
+      })
+      if (!res.ok) return false
+      const ownerId = (await res.json().catch(() => null)) as unknown
+      if (typeof ownerId !== "string" || !ownerId.trim()) return false
+      this.channelOwnerCache.set(channelId, ownerId.trim())
+      return ownerId.trim() === client.uid
+    } catch {
+      return false
+    }
   }
 }
 

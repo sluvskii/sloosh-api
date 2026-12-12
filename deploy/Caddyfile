@@ -12,27 +12,42 @@
 }
 
 api.slooshapp.ru {
-	encode zstd gzip
-
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		-Server
 	}
 
-	reverse_proxy api:3000 {
-		header_up -CF-Connecting-IP
-		header_up -X-Vercel-Forwarded-For
-		header_up X-Real-IP {remote_host}
-		header_up X-Forwarded-For {remote_host}
-		header_up X-Forwarded-Proto {scheme}
-		lb_try_duration 6s
-		lb_try_interval 250ms
-		transport http {
-			dial_timeout 3s
-			response_header_timeout 20s
-			keepalive 90s
-			keepalive_idle_conns 128
+	@ws path /ws
+	handle @ws {
+		reverse_proxy api:3000 {
+			header_up -CF-Connecting-IP
+			header_up -X-Vercel-Forwarded-For
+			header_up X-Real-IP {remote_host}
+			lb_try_duration 6s
+			lb_try_interval 250ms
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 10s
+			}
+		}
+	}
+
+	handle {
+		encode zstd gzip
+
+		reverse_proxy api:3000 {
+			header_up -CF-Connecting-IP
+			header_up -X-Vercel-Forwarded-For
+			header_up X-Real-IP {remote_host}
+			lb_try_duration 6s
+			lb_try_interval 250ms
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 20s
+				keepalive 90s
+				keepalive_idle_conns 128
+			}
 		}
 	}
 }

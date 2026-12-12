@@ -35,6 +35,7 @@ export interface WatchPartySwipeState {
   deck: SwipeMovieCandidate[]
   votes: Record<string, Record<string, boolean>>
   matchedMedia: SwipeMovieCandidate | null
+  launchedPartyId?: string
 }
 
 export interface WatchPartyRoomState {
@@ -88,6 +89,7 @@ export type WsInboundMessage =
       type: "wp:create"
       partyId: string
       guestUid?: string
+      swipePartyId?: string
       hostName?: string
       mediaId: string
       mediaType?: "movie" | "tv"

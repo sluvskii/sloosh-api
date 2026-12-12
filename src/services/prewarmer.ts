@@ -69,14 +69,19 @@ export function getWarmSwipeCandidates(
   limit = 24
 ): SwipeMovieCandidate[] {
   const all = Array.from(warmSwipeCandidates.values())
-  const filtered = all.filter((item) => {
+  let filtered = all.filter((item) => {
     if (category === "movie") return item.mediaType === "movie"
     if (category === "tv") return item.mediaType === "tv"
     if (category === "anime") {
-      return (item.genres || []).some((g) => g.toLowerCase().includes("аниме") || g.toLowerCase().includes("мульт"))
+      return (item.genres || []).some((g) => g.toLowerCase().includes("аниме"))
     }
     return true
   })
+  if (category === "anime" && filtered.length < 6) {
+    filtered = all.filter((item) =>
+      (item.genres || []).some((g) => g.toLowerCase().includes("аниме") || g.toLowerCase().includes("мульт"))
+    )
+  }
   const source = filtered.length >= 6 ? filtered : all
   // Shuffle deterministically-lightly using Fisher-Yates so repeated rooms get fresh order
   const copy = source.slice()
@@ -171,8 +176,16 @@ function captureSwipeCandidatesFromPayload(payloadJson: unknown): void {
       : undefined
     const ratingVal = Number(item.rating ?? item.voteAverage ?? item.ratingTmdb ?? 0)
     const yearVal = Number(item.year ?? 0)
+    const rawOverview =
+      typeof item.overview === "string" && item.overview.trim()
+        ? item.overview.trim()
+        : typeof item.description === "string" && item.description.trim()
+          ? item.description.trim()
+          : undefined
 
-    if (warmSwipeCandidates.size >= 160 && !warmSwipeCandidates.has(canonicalId)) {
+    if (warmSwipeCandidates.has(canonicalId)) {
+      warmSwipeCandidates.delete(canonicalId)
+    } else if (warmSwipeCandidates.size >= 160) {
       const oldest = warmSwipeCandidates.keys().next().value
       if (oldest) warmSwipeCandidates.delete(oldest)
     }
@@ -187,7 +200,7 @@ function captureSwipeCandidatesFromPayload(payloadJson: unknown): void {
       year: Number.isFinite(yearVal) && yearVal > 1900 ? Math.floor(yearVal) : undefined,
       rating: Number.isFinite(ratingVal) && ratingVal > 0 ? Math.round(ratingVal * 10) / 10 : undefined,
       genres,
-      overview: typeof item.overview === "string" ? item.overview.slice(0, 220) : undefined,
+      overview: rawOverview ? rawOverview.slice(0, 220) : undefined,
     })
   }
 }

@@ -22,6 +22,8 @@ const {
 } = await import("../src/services/prewarmer")
 const {
   canonicalizeVoiceoverName,
+  decodeRtdbSafeKey,
+  encodeRtdbSafeKey,
   resetVoiceoverMemoryCacheForTesting,
 } = await import("../src/services/voiceovers")
 const { SlooshWebSocketHub } = await import("../src/ws/hub")
@@ -119,16 +121,45 @@ describe("voiceover ranking & canonicalization", () => {
     resetVoiceoverMemoryCacheForTesting()
   })
 
-  it("canonicalizes aliases and rejects placeholders", () => {
+  it("canonicalizes aliases and rejects placeholders and subtitles", () => {
     assert.equal(canonicalizeVoiceoverName("Авто"), null)
     assert.equal(canonicalizeVoiceoverName("Дорожка 2"), null)
+    assert.equal(canonicalizeVoiceoverName("Русские субтитры"), null)
+    assert.equal(canonicalizeVoiceoverName("Subtitles"), null)
     assert.equal(canonicalizeVoiceoverName("RHS")?.displayName, "Red Head Sound")
     assert.equal(canonicalizeVoiceoverName("Red Head Sound (RHS)")?.canonicalKey, "red_head_sound")
     assert.equal(canonicalizeVoiceoverName("Лостфильм")?.displayName, "LostFilm")
+    assert.equal(canonicalizeVoiceoverName("Дублированный")?.displayName, "Дубляж")
+    assert.equal(canonicalizeVoiceoverName("(Russian) Movie Dubbing")?.displayName, "Дубляж")
+    assert.equal(decodeRtdbSafeKey(encodeRtdbSafeKey("Eng.Original")), "Eng.Original")
+    assert.equal(encodeRtdbSafeKey("Eng.Original"), "Eng_dot_Original")
     assert.notEqual(
       canonicalizeVoiceoverName("Eng.Original")?.canonicalKey,
       canonicalizeVoiceoverName("Eng Commentary")?.canonicalKey
     )
+  })
+
+  it("prevents passive auto-only votes from locking topVoice without explicit confirmation", async () => {
+    const { kv } = createMemoryKvStore()
+    setRuntimeAdapters({ kvStore: kv })
+
+    const u1 = await tokenFor("user-auto-1")
+    const u2 = await tokenFor("user-auto-2")
+
+    await app.request("/api/v1/voiceovers/vote", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${u1}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ mediaKey: "kp_777", voiceName: "Дубляж", mode: "auto" }),
+    })
+    const res2 = await app.request("/api/v1/voiceovers/vote", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${u2}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ mediaKey: "kp_777", voiceName: "Дубляж", mode: "auto" }),
+    })
+    assert.equal(res2.status, 200)
+    const body2 = (await res2.json()) as any
+    assert.equal(body2.data.totalVotes, 2)
+    assert.equal(body2.data.topVoice, null)
   })
 
   it("transfers user vote instead of double-counting and protects explicit votes from passive auto pings", async () => {
@@ -318,6 +349,41 @@ describe("bounded cache prewarmer & internal trust", () => {
     await prewarmer.stop()
   })
 
+  it("captures tmdb description into swipe card overview and separates anime from cartoons", async () => {
+    const animeItems = Array.from({ length: 6 }, (_, i) => ({
+      id: `tv_${500 + i}`,
+      type: "tv",
+      title: `Аниме ${i + 1}`,
+      description: `Описание аниме ${i + 1}`,
+      genres: [{ id: "16", name: "мультфильм" }, { id: "anime", name: "аниме" }],
+    }))
+    const cartoonItems = Array.from({ length: 6 }, (_, i) => ({
+      id: `movie_${600 + i}`,
+      type: "movie",
+      title: `Мультфильм ${i + 1}`,
+      description: `Описание мультика ${i + 1}`,
+      genres: [{ id: "16", name: "мультфильм" }],
+    }))
+
+    const prewarmer = new CatalogPrewarmer({
+      appFetch: async () =>
+        new Response(
+          JSON.stringify({ status: "success", data: { items: [...animeItems, ...cartoonItems] } }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        ),
+      routeDelayMs: 0,
+      imageDelayMs: 0,
+      maxImagesPerCycle: 0,
+    })
+
+    await prewarmer.runCycle()
+    const animeDeck = getWarmSwipeCandidates("anime", 10)
+    assert.equal(animeDeck.length, 6)
+    assert.ok(animeDeck.every((c) => c.title.startsWith("Аниме")))
+    assert.ok(animeDeck.every((c) => typeof c.overview === "string" && c.overview.startsWith("Описание аниме")))
+    await prewarmer.stop()
+  })
+
   it("stops image prewarming when disk cache exceeds fill threshold", async () => {
     const fetchedImages: string[] = []
     const fullDiskCache: ImageDiskCacheAdapter = {
@@ -393,12 +459,14 @@ describe("websocket hub: auth, presence, messenger & watch party 2.0", () => {
     resetRuntimeAdapters()
   })
 
-  async function startTestWsServer() {
+  async function startTestWsServer(channelOwners: Record<string, string> = { ch_cinema: "alice" }) {
     const { kv, data: kvData } = createMemoryKvStore()
     setRuntimeAdapters({ kvStore: kv })
 
     const hub = new SlooshWebSocketHub({
       verifyToken: (t, opts) => verifyFirebaseIdToken(t, { ...opts, checkBan: false }),
+      verifyChannelOwner: async (channelId, uid, isAdmin) =>
+        isAdmin || channelOwners[channelId] === uid,
       offlineGraceMs: 0,
       heartbeatIntervalMs: 0,
     })
@@ -492,6 +560,20 @@ describe("websocket hub: auth, presence, messenger & watch party 2.0", () => {
       assert.equal(typingEvt.senderUid, "alice")
       assert.equal(typingEvt.isTyping, true)
 
+      // Charlie cannot spoof Alice's senderId in DM
+      a.ws.send(
+        JSON.stringify({
+          type: "chat:event",
+          chatId,
+          peerUid: "bob",
+          action: "message",
+          messageId: "msg_spoof",
+          message: { id: "msg_spoof", senderId: "bob", text: "Fake!" },
+        })
+      )
+      const senderErr = await a.queue.nextWhere((m) => m.type === "error" && m.code === "forbidden_sender")
+      assert.equal(senderErr.code, "forbidden_sender")
+
       a.ws.send(
         JSON.stringify({
           type: "chat:event",
@@ -499,17 +581,30 @@ describe("websocket hub: auth, presence, messenger & watch party 2.0", () => {
           peerUid: "bob",
           action: "message",
           messageId: "msg_1",
-          message: { id: "msg_1", text: "Привет!" },
+          message: { id: "msg_1", senderId: "alice", text: "Привет!" },
         })
       )
       const dmEvt = await b.queue.nextWhere((m) => m.type === "chat:event" && m.messageId === "msg_1")
       assert.equal(dmEvt.senderUid, "alice")
       assert.equal(dmEvt.message.text, "Привет!")
 
-      // Channel subscribe + broadcast
+      // Channel subscribe + owner enforcement (non-owner cannot forge post/delete/pin, but can react)
       b.ws.send(JSON.stringify({ type: "channel:subscribe", channelIds: ["ch_cinema"] }))
-      // Small tick for subscription registration
+      a.ws.send(JSON.stringify({ type: "channel:subscribe", channelIds: ["ch_cinema"] }))
       await new Promise((r) => setTimeout(r, 20))
+
+      c.ws.send(
+        JSON.stringify({
+          type: "channel:event",
+          channelId: "ch_cinema",
+          postId: "forged_post",
+          action: "post",
+          post: { id: "forged_post", text: "hacked" },
+        })
+      )
+      const chErr = await c.queue.nextWhere((m) => m.type === "error" && m.code === "forbidden_channel")
+      assert.equal(chErr.code, "forbidden_channel")
+
       a.ws.send(
         JSON.stringify({
           type: "channel:event",
@@ -520,6 +615,19 @@ describe("websocket hub: auth, presence, messenger & watch party 2.0", () => {
       )
       const chEvt = await b.queue.nextWhere((m) => m.type === "channel:event" && m.postId === "post_1")
       assert.equal(chEvt.actorUid, "alice")
+
+      b.ws.send(
+        JSON.stringify({
+          type: "channel:event",
+          channelId: "ch_cinema",
+          postId: "post_1",
+          action: "reaction",
+          emoji: "❤️",
+        })
+      )
+      const chReact = await a.queue.nextWhere((m) => m.type === "channel:event" && m.action === "reaction")
+      assert.equal(chReact.actorUid, "bob")
+      assert.equal(chReact.emoji, "❤️")
 
       // Watch Party 2.0: Swipe Room mutual match -> live playback sync -> live reactions -> close
       const swipePartyId = "wp_swipe_1"
@@ -557,13 +665,19 @@ describe("websocket hub: auth, presence, messenger & watch party 2.0", () => {
       assert.equal(matchA.matchedMedia.id, "kp_20")
       assert.equal(matchB.matchedMedia.title, "Дюна")
 
-      // Transition into playback Watch Party 2.0
+      // Joining a nonexistent room returns wp:not_found (never wp:closed)
+      b.ws.send(JSON.stringify({ type: "wp:join", partyId: "wp_missing_999" }))
+      const missingEvt = await b.queue.nextWhere((m) => m.type === "wp:not_found" && m.partyId === "wp_missing_999")
+      assert.equal(missingEvt.partyId, "wp_missing_999")
+
+      // Transition into playback Watch Party 2.0 linked to swipePartyId -> notifies peer Bob
       const watchPartyId = "wp_play_1"
       a.ws.send(
         JSON.stringify({
           type: "wp:create",
           partyId: watchPartyId,
           guestUid: "bob",
+          swipePartyId,
           hostName: "Алиса",
           mediaId: "kp_20",
           mediaType: "movie",
@@ -573,6 +687,20 @@ describe("websocket hub: auth, presence, messenger & watch party 2.0", () => {
         })
       )
       await a.queue.nextWhere((m) => m.type === "wp:state" && m.room?.partyId === watchPartyId)
+      const launchedNotice = await b.queue.nextWhere((m) => m.type === "wp:swipe:launched" && m.watchPartyId === watchPartyId)
+      assert.equal(launchedNotice.swipePartyId, swipePartyId)
+
+      // Charlie cannot overwrite an existing active Watch Party room
+      c.ws.send(
+        JSON.stringify({
+          type: "wp:create",
+          partyId: watchPartyId,
+          mediaId: "kp_99",
+          title: "Hijack",
+        })
+      )
+      const hijackErr = await c.queue.nextWhere((m) => m.type === "error" && m.code === "forbidden_wp")
+      assert.equal(hijackErr.code, "forbidden_wp")
 
       b.ws.send(JSON.stringify({ type: "wp:join", partyId: watchPartyId, displayName: "Боб" }))
       await b.queue.nextWhere((m) => m.type === "wp:state" && m.room?.partyId === watchPartyId)
