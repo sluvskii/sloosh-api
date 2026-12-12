@@ -24,7 +24,7 @@ export interface ImageDiskCacheOptions {
 
 export class ImageDiskCache implements ImageDiskCacheAdapter {
   private readonly dir: string
-  private readonly maxBytes: number
+  readonly maxBytes: number
   private readonly autoPruneEnabled: boolean
   private pruneTimer: ReturnType<typeof setInterval> | null = null
   private pruning = false
@@ -67,6 +67,17 @@ export class ImageDiskCache implements ImageDiskCacheAdapter {
       shardDir,
       binPath: join(shardDir, `${hash}.bin`),
       metaPath: join(shardDir, `${hash}.type`),
+    }
+  }
+
+  async has(cacheKey: string): Promise<boolean> {
+    if (this.closed) return false
+    const { binPath } = this.pathsForKey(cacheKey)
+    try {
+      const s = await stat(binPath)
+      return s.isFile() && s.size > 0
+    } catch {
+      return false
     }
   }
 

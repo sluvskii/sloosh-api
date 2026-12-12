@@ -5,9 +5,11 @@ import app from "./index"
 import { config } from "./config"
 import { setRuntimeAdapters } from "./services/runtimeAdapters"
 import { fetchRemoteOverridesIfNeeded } from "./services/overrides"
+import { CatalogPrewarmer, setActivePrewarmer } from "./services/prewarmer"
 import { createRedisAdapters, type RedisAdaptersBundle } from "./node/redisAdapter"
 import { ImageDiskCache } from "./node/imageDiskCache"
 import { createIpv4CachedAgent, installGlobalIpv4Fetch } from "./node/ipv4Dispatcher"
+import { SlooshWebSocketHub, setActiveWsHub } from "./ws/hub"
 
 // VPS has IPv4-only routing on Alpine/musl; lock all outbound fetches strictly to
 // IPv4 with an in-memory 60s single-flight DNS cache and 60s HTTP keep-alive pool.
@@ -39,10 +41,40 @@ if (imageCacheDir) {
   console.log(`[sloosh-server] Disk image cache enabled at ${imageCacheDir} (cap=${imageCacheMaxMb} MB)`)
 }
 
+const wsHub = new SlooshWebSocketHub({
+  appFetch: (req) => Promise.resolve(app.fetch(req)),
+})
+setActiveWsHub(wsHub)
+
+let prewarmer: CatalogPrewarmer | null = null
+if (process.env.ENABLE_PREWARMER !== "0" && process.env.NODE_ENV !== "test") {
+  prewarmer = new CatalogPrewarmer({
+    appFetch: (req) => Promise.resolve(app.fetch(req)),
+    imageCache,
+  })
+  setActivePrewarmer(prewarmer)
+  prewarmer.start()
+  console.log("[sloosh-server] Gentle background cache prewarmer scheduled")
+}
+
 setRuntimeAdapters({
   responseCache: redisBundle?.responseCache,
   rateLimit: redisBundle?.rateLimit,
   imageCache: imageCache ?? undefined,
+  kvStore: redisBundle?.kvStore,
+  getWsStats: () => wsHub.stats(),
+  getPrewarmerStats: () => {
+    if (!prewarmer) return null
+    const s = prewarmer.status()
+    return {
+      running: s.running,
+      cycles: s.cyclesCompleted,
+      lastDurationMs: s.lastDurationMs,
+      lastWarmedRoutes: s.lastWarmedRoutes,
+      lastWarmedImages: s.lastWarmedImages,
+      swipeDeckSize: s.swipeDeckSize,
+    }
+  },
   runtimeName: "node-docker",
 })
 
@@ -58,9 +90,19 @@ const server = serve(
     hostname,
   },
   (info) => {
-    console.log(`[sloosh-server] Listening on http://${hostname}:${info.port}`)
+    console.log(`[sloosh-server] Listening on http://${hostname}:${info.port} (WS /ws ready)`)
   }
 )
+
+server.on("upgrade", (req, socket, head) => {
+  void wsHub.handleUpgrade(req, socket, head).catch(() => {
+    try {
+      socket.destroy()
+    } catch {
+      // Ignore
+    }
+  })
+})
 
 let shuttingDown = false
 async function shutdown(signal: string) {
@@ -75,6 +117,10 @@ async function shutdown(signal: string) {
   forceTimer.unref()
 
   try {
+    await Promise.all([
+      prewarmer?.stop().catch(() => {}),
+      wsHub.close().catch(() => {}),
+    ])
     await new Promise<void>((resolve) => {
       server.close(() => resolve())
       // Close idle HTTP/1.1 keep-alive sockets immediately (e.g. Caddy upstream pool)

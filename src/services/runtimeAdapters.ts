@@ -62,17 +62,43 @@ export interface ImageDiskCacheStats {
   bytes: number
 }
 
+export interface KvStoreAdapter {
+  getJson<T>(key: string): Promise<T | null>
+  setJson<T>(key: string, value: T, ttlSec?: number): Promise<void>
+  del(key: string): Promise<void>
+}
+
 export interface ImageDiskCacheAdapter {
+  maxBytes?: number
+  has?(cacheKey: string): Promise<boolean>
   get(cacheKey: string): Promise<CachedImageEntry | null>
   set(cacheKey: string, body: Uint8Array, contentType: string): Promise<void>
   stats(): Promise<ImageDiskCacheStats>
   close(): Promise<void>
 }
 
+export interface WsRuntimeStats {
+  connectedSockets: number
+  onlineUsers: number
+  activeWatchParties: number
+}
+
+export interface PrewarmerRuntimeStats {
+  running: boolean
+  cycles: number
+  lastDurationMs: number | null
+  lastWarmedRoutes: number
+  lastWarmedImages: number
+  swipeDeckSize: number
+}
+
 export interface RuntimeAdapters {
   responseCache?: ResponseCacheAdapter
   rateLimit?: RateLimitAdapter
   imageCache?: ImageDiskCacheAdapter
+  kvStore?: KvStoreAdapter
+  getWsStats?: () => WsRuntimeStats | null
+  getPrewarmerStats?: () => PrewarmerRuntimeStats | null
   runtimeName?: string
 }
 
@@ -102,6 +128,7 @@ export function isPathCacheable(path: string): boolean {
     path.includes("/config/") ||
     path.includes("/scrapers/") ||
     path.includes("/streams/") ||
+    path.includes("/voiceovers") ||
     path.startsWith("/api/v1/images/")
   ) {
     return false

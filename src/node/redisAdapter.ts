@@ -1,6 +1,7 @@
 import Redis from "ioredis"
 import type {
   CachedHttpEntry,
+  KvStoreAdapter,
   RateLimitAdapter,
   RateLimitResult,
   ResponseCacheAdapter,
@@ -9,6 +10,7 @@ import type {
 const CACHE_PREFIX = "sloosh:http:v1:"
 const EPOCH_KEY = "sloosh:http:epoch"
 const RATE_LIMIT_PREFIX = "sloosh:rl:v1:"
+const KV_PREFIX = "sloosh:kv:v1:"
 const CIRCUIT_FAILURE_THRESHOLD = 3
 const CIRCUIT_OPEN_MS = 15_000
 const EPOCH_CACHE_TTL_MS = 2_000
@@ -25,6 +27,7 @@ return {current, pttl}
 export interface RedisAdaptersBundle {
   responseCache: ResponseCacheAdapter
   rateLimit: RateLimitAdapter
+  kvStore: KvStoreAdapter
   close: () => Promise<void>
 }
 
@@ -188,9 +191,50 @@ export function createRedisAdapters(redisUrl: string): RedisAdaptersBundle {
     },
   }
 
+  const kvStore: KvStoreAdapter = {
+    async getJson<T>(key: string): Promise<T | null> {
+      if (!isAvailable()) return null
+      try {
+        const raw = await client.get(`${KV_PREFIX}${key}`)
+        recordSuccess()
+        if (!raw) return null
+        return JSON.parse(raw) as T
+      } catch {
+        recordFailure()
+        return null
+      }
+    },
+
+    async setJson<T>(key: string, value: T, ttlSec?: number): Promise<void> {
+      if (!isAvailable()) return
+      try {
+        const serialized = JSON.stringify(value)
+        if (ttlSec && ttlSec > 0) {
+          await client.set(`${KV_PREFIX}${key}`, serialized, "EX", Math.max(10, Math.floor(ttlSec)))
+        } else {
+          await client.set(`${KV_PREFIX}${key}`, serialized)
+        }
+        recordSuccess()
+      } catch {
+        recordFailure()
+      }
+    },
+
+    async del(key: string): Promise<void> {
+      if (!isAvailable()) return
+      try {
+        await client.del(`${KV_PREFIX}${key}`)
+        recordSuccess()
+      } catch {
+        recordFailure()
+      }
+    },
+  }
+
   return {
     responseCache,
     rateLimit,
+    kvStore,
     close: responseCache.close,
   }
 }

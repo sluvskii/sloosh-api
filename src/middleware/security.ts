@@ -4,10 +4,12 @@ import {
   errors as joseErrors,
   jwtVerify,
   type JSONWebKeySet,
+  type JWTPayload,
   type JWTVerifyGetKey,
 } from "jose"
 import { LRUCache } from "lru-cache"
 import { config } from "../config"
+import { isPathCacheable, isTrustedInternalRevalidation } from "../services/runtimeAdapters"
 
 const DEFAULT_JWKS_URL =
   "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
@@ -207,6 +209,79 @@ async function isUserBanned(uid: string, idToken: string): Promise<boolean> {
   return promise
 }
 
+export type VerifyFirebaseTokenOutcome =
+  | {
+      ok: true
+      uid: string
+      payload: JWTPayload
+      isAdmin: boolean
+    }
+  | {
+      ok: false
+      status: 401 | 403 | 503
+      message: string
+    }
+
+/**
+ * Shared Firebase ID token verification (Google RS256 JWKS + optional RTDB ban check).
+ * Used identically by HTTP `securityMiddleware` and `/ws` WebSocket upgrades.
+ */
+export async function verifyFirebaseIdToken(
+  idToken: string,
+  options: { checkBan?: boolean } = {}
+): Promise<VerifyFirebaseTokenOutcome> {
+  const token = idToken.trim()
+  if (!token || token.length > 8192) {
+    return {
+      ok: false,
+      status: 401,
+      message: "Unauthorized: Invalid or expired token.",
+    }
+  }
+
+  let payload: JWTPayload
+  try {
+    const verified = await jwtVerify(token, googleJwksResolver, {
+      issuer: `https://securetoken.google.com/${config.firebaseProjectId}`,
+      audience: config.firebaseProjectId,
+    })
+    payload = verified.payload
+  } catch (err: any) {
+    if (err instanceof JwksUnavailableError) {
+      return {
+        ok: false,
+        status: 503,
+        message: "Authentication service temporarily unavailable. Please retry.",
+      }
+    }
+    return {
+      ok: false,
+      status: 401,
+      message: "Unauthorized: Invalid or expired token.",
+    }
+  }
+
+  const uid = typeof payload.sub === "string" ? payload.sub.trim() : ""
+  if (!uid) {
+    return {
+      ok: false,
+      status: 401,
+      message: "Unauthorized: Invalid or expired token.",
+    }
+  }
+
+  const isAdmin = config.adminUids.includes(uid)
+  if (options.checkBan !== false && !isAdmin && (await isUserBanned(uid, token))) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Forbidden: Account is suspended.",
+    }
+  }
+
+  return { ok: true, uid, payload, isAdmin }
+}
+
 /**
  * Pure Zero-Static-Secrets Security Middleware:
  * 1. Requires a cryptographically valid Firebase ID token (RS256, Google JWKS) on every /api route.
@@ -224,6 +299,16 @@ export async function securityMiddleware(c: Context, next: Next): Promise<void |
     return next()
   }
 
+  // Allow process-internal cache prewarm / SWR revalidation on cacheable GET endpoints only.
+  // Secret header value is generated fresh in memory at boot and unreachable from external clients.
+  if (
+    c.req.method === "GET" &&
+    isPathCacheable(c.req.path) &&
+    isTrustedInternalRevalidation((name) => c.req.header(name))
+  ) {
+    return next()
+  }
+
   const authHeader = c.req.header("Authorization") || c.req.header("authorization")
 
   // Require Authorization: Bearer <Firebase ID token>
@@ -238,39 +323,21 @@ export async function securityMiddleware(c: Context, next: Next): Promise<void |
   }
 
   const idToken = authHeader.slice(7).trim()
-  let uid: string | undefined
-  try {
-    const { payload } = await jwtVerify(idToken, googleJwksResolver, {
-      issuer: `https://securetoken.google.com/${config.firebaseProjectId}`,
-      audience: config.firebaseProjectId,
-    })
-    c.set("authUser", payload)
-    c.set("authToken", idToken)
-    uid = typeof payload.sub === "string" ? payload.sub : undefined
-  } catch (err: any) {
-    if (err instanceof JwksUnavailableError) {
+  const verified = await verifyFirebaseIdToken(idToken, { checkBan: true })
+  if (!verified.ok) {
+    if (verified.status === 503) {
       c.header("Retry-After", "5")
-      return c.json(
-        { status: "error", message: "Authentication service temporarily unavailable. Please retry." },
-        503
-      )
     }
-    return c.json(
-      { status: "error", message: "Unauthorized: Invalid or expired token." },
-      401
-    )
+    return c.json({ status: "error", message: verified.message }, verified.status)
   }
 
-  if (uid && !config.adminUids.includes(uid) && (await isUserBanned(uid, idToken))) {
-    return c.json(
-      { status: "error", message: "Forbidden: Account is suspended." },
-      403
-    )
-  }
+  c.set("authUser", verified.payload)
+  c.set("authToken", idToken)
+  const uid = verified.uid
 
   // Admin guard: mutating artwork overrides is an admin-only operation
   if (c.req.method !== "GET" && c.req.path.includes("/overrides")) {
-    if (!uid || !config.adminUids.includes(uid)) {
+    if (!uid || !verified.isAdmin) {
       return c.json({ status: "error", message: "Forbidden: Admin privileges required." }, 403)
     }
   }

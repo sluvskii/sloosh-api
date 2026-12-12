@@ -64,6 +64,9 @@ export function resolveRateLimitRule(path: string): RateLimitRule {
   if (normalized.includes("/overrides")) {
     return { bucket: "overrides", max: 120, windowMs: 60_000 }
   }
+  if (normalized.startsWith("/voiceovers")) {
+    return { bucket: "voiceovers", max: 120, windowMs: 60_000 }
+  }
   if (
     normalized.startsWith("/search") ||
     normalized.startsWith("/discover") ||

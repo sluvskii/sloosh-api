@@ -5,6 +5,7 @@ import { config } from "./config"
 import { mediaRouter } from "./routes/media"
 import { searchRouter } from "./routes/search"
 import { categoriesRouter } from "./routes/categories"
+import voiceoversRouter from "./routes/voiceovers"
 import { tmdb, TmdbHttpError, clearTmdbSubrequestCache } from "./services/tmdb"
 import { lookupAllohaCatalog, resolveTmdbInfoByKp } from "./services/alloha"
 import { listCache, detailsCache, imageNotFoundCache, getCached, setCached } from "./services/cache"
@@ -75,6 +76,9 @@ app.get("/health", async (c) => {
     ? await adapters.imageCache.stats().catch(() => ({ enabled: true, files: 0, bytes: 0 }))
     : { enabled: false, files: 0, bytes: 0 }
 
+  const prewarmerStatus = adapters.getPrewarmerStats?.() ?? null
+  const wsStats = adapters.getWsStats?.() ?? null
+
   return c.json({
     status: "ok",
     runtime: adapters.runtimeName || "edge",
@@ -85,6 +89,8 @@ app.get("/health", async (c) => {
       files: imageCacheStats.files,
       mb: Math.round((imageCacheStats.bytes / (1024 * 1024)) * 10) / 10,
     },
+    ...(wsStats ? { ws: wsStats } : {}),
+    ...(prewarmerStatus ? { prewarmer: prewarmerStatus } : {}),
   })
 })
 
@@ -229,6 +235,8 @@ app.route("/api/v1", mediaRouter)
 app.route("/api/v2", mediaRouter)
 app.route("/api/v1", categoriesRouter)
 app.route("/api/v2", categoriesRouter)
+app.route("/api/v1", voiceoversRouter)
+app.route("/api/v2", voiceoversRouter)
 
 // Server-side Alloha Catalog Proxy (signed-in clients only, zero balancer tokens exposed to client).
 const allohaStreamHandler = async (c: any) => {
