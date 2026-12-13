@@ -172,7 +172,7 @@ app.get("/endpoint.json", async (c) => {
     const fallbackBody = JSON.stringify({
       apiBaseUrl: publicApiBase,
       imagesBaseUrl: publicApiBase,
-      fallbackUrls: ["https://api.sloosh.workers.dev", "https://api-sloosh.vercel.app"],
+      fallbackUrls: ["https://api-sloosh.vercel.app", "https://api.sloosh.workers.dev"],
       balancerBaseUrl: config.alloha.baseUrl,
       notice: null,
       mediaOverrides: {},
