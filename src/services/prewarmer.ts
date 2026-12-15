@@ -51,8 +51,8 @@ export const PREWARM_ROUTES: ReadonlyArray<{ path: string; includePosters: boole
   { path: "/api/v1/movies/popular?page=1", includePosters: true },
   { path: "/api/v1/tv/popular?page=1", includePosters: true },
   { path: "/api/v1/movies/top-rated?page=1", includePosters: true },
-  { path: "/api/v1/tv/top-rated?page=1", includePosters: false },
-  { path: "/api/v1/cartoons?page=1", includePosters: false },
+  { path: "/api/v1/tv/top-rated?page=1", includePosters: true },
+  { path: "/api/v1/cartoons?page=1", includePosters: true },
   { path: "/api/v1/anime?order=popular&page=1", includePosters: true },
   { path: "/api/v1/anime?order=top&page=1", includePosters: false },
   { path: "/api/v1/trending?page=2&window=week", includePosters: false },
@@ -364,9 +364,11 @@ export class CatalogPrewarmer {
                 try {
                   const json = JSON.parse(bodyText)
                   captureSwipeCandidatesFromPayload(json)
-                  if (route.includePosters) {
-                    for (const p of extractPrewarmPosterPaths(json, 16)) {
-                      if (!seenPosters.has(p) && posterQueue.length < this.maxImagesPerCycle) {
+                  if (route.includePosters && this.maxImagesPerCycle > 0) {
+                    // Collect candidates across ALL routes (up to a safe cap of 256) so already-cached
+                    // posters from earlier routes never starve later categories like top-rated, cartoons, or anime.
+                    for (const p of extractPrewarmPosterPaths(json, 20)) {
+                      if (!seenPosters.has(p) && posterQueue.length < 256) {
                         seenPosters.add(p)
                         posterQueue.push(p)
                       }
@@ -388,7 +390,7 @@ export class CatalogPrewarmer {
 
         // Gentle bounded image prewarm (respecting disk fill ratio & zero redundant reads)
         const activeImageCache = this.imageCache ?? getRuntimeAdapters().imageCache
-        let allowImages = posterQueue.length > 0 && !this.stopped
+        let allowImages = this.maxImagesPerCycle > 0 && posterQueue.length > 0 && !this.stopped
         if (allowImages && activeImageCache) {
           const stats = await activeImageCache.stats().catch(() => null)
           const cap = activeImageCache.maxBytes

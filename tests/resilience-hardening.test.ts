@@ -252,6 +252,16 @@ describe("rateLimitMiddleware: normalized buckets, anti-spoofing, internal SWR b
     )
     assert.equal(external.status, 200)
     assert.deepEqual(seenKeys, ["ip:91.200.10.20:catalog"])
+
+    // Static TMDB image proxy uses zero-RTT in-memory rate limiting (no Redis round-trip per poster)
+    testApp.get("/api/v1/images/tmdb/:size/*", (c) => c.text("ok"))
+    const imgRes = await testApp.fetch(
+      new Request("http://test/api/v1/images/tmdb/w500/poster.jpg", {
+        headers: { "x-real-ip": "91.200.10.20" },
+      })
+    )
+    assert.equal(imgRes.status, 200)
+    assert.deepEqual(seenKeys, ["ip:91.200.10.20:catalog"])
   })
 })
 
@@ -440,6 +450,7 @@ describe("image proxy & ImageDiskCache: single-write dedup, mutable Cache-Contro
       for (const res of responses) {
         assert.equal(res.status, 200)
         assert.equal(res.headers.get("Cache-Control"), "public, max-age=31536000, immutable")
+        assert.equal(res.headers.get("Vary"), null)
         const bytes = new Uint8Array(await res.arrayBuffer())
         assert.deepEqual(Array.from(bytes), Array.from(fakeJpeg))
       }

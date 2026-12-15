@@ -203,11 +203,15 @@ app.use("/api/*", createResponseCacheMiddleware((req) => Promise.resolve(app.fet
 app.use("/api/*", async (c, next) => {
   await next()
   if (c.req.method === "GET" && c.res.status === 200) {
-    // Only vary on Accept-Encoding so Cloudflare and Edge CDNs can globally cache across all authorized clients
-    c.header("Vary", "Accept-Encoding")
+    const path = c.req.path
+    const isImageRoute = path.startsWith("/api/v1/images/") || path.startsWith("/api/v2/images/")
+    if (!isImageRoute) {
+      // Only vary on Accept-Encoding for compressible text/JSON responses; binary images must not
+      // carry Vary: Accept-Encoding because iOS CFURLCache manual lookups omit Accept-Encoding.
+      c.header("Vary", "Accept-Encoding")
+    }
     c.header("X-Powered-By", "sloosh-edge")
     if (!c.res.headers.has("Cache-Control")) {
-      const path = c.req.path
       if (path.includes("/overrides")) {
         c.header("Cache-Control", "no-cache, no-store, must-revalidate")
       } else if (path.includes("/config/") || path.includes("/scrapers/") || path.includes("/streams/")) {

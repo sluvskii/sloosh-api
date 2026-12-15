@@ -33,6 +33,23 @@ api.slooshapp.ru {
 		}
 	}
 
+	@images path /api/v1/images/* /api/v2/images/*
+	handle @images {
+		reverse_proxy api:3000 {
+			header_up -CF-Connecting-IP
+			header_up -X-Vercel-Forwarded-For
+			header_up X-Real-IP {remote_host}
+			lb_try_duration 6s
+			lb_try_interval 250ms
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 20s
+				keepalive 90s
+				keepalive_idle_conns 128
+			}
+		}
+	}
+
 	handle {
 		encode zstd gzip
 

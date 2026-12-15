@@ -547,6 +547,88 @@ describe("bounded cache prewarmer & internal trust", () => {
     assert.equal(prewarmer.status().swipeDeckSize, 240)
     await prewarmer.stop()
   })
+
+  it("does not starve later categories when earlier routes already fill maxImagesPerCycle with cached posters", async () => {
+    const cachedKeys = new Set<string>([
+      "https://image.tmdb.org/t/p/w500/warm_0.jpg",
+      "https://image.tmdb.org/t/p/w500/warm_1.jpg",
+      "https://image.tmdb.org/t/p/w500/warm_2.jpg",
+    ])
+    const fetchedImages: string[] = []
+    const mockImageCache: ImageDiskCacheAdapter = {
+      maxBytes: 100 * 1024 * 1024,
+      async has(key) {
+        return cachedKeys.has(key)
+      },
+      async get() {
+        return null
+      },
+      async set() {},
+      async stats() {
+        return { enabled: true, files: cachedKeys.size, bytes: 1024 }
+      },
+      async close() {},
+    }
+
+    const prewarmer = new CatalogPrewarmer({
+      appFetch: async (req) => {
+        const u = new URL(req.url)
+        if (u.pathname.startsWith("/api/v1/images/")) {
+          fetchedImages.push(u.pathname)
+          return new Response(new Uint8Array([1, 2]), { status: 200 })
+        }
+        if (u.pathname === "/api/v1/trending") {
+          return new Response(
+            JSON.stringify({
+              status: "success",
+              data: {
+                items: [0, 1, 2].map((i) => ({
+                  id: `movie_w${i}`,
+                  type: "movie",
+                  title: `Warm ${i}`,
+                  poster: `/api/v1/images/tmdb/w500/warm_${i}.jpg`,
+                })),
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        }
+        if (u.pathname === "/api/v1/movies/top-rated" && u.searchParams.get("page") === "1") {
+          return new Response(
+            JSON.stringify({
+              status: "success",
+              data: {
+                items: [
+                  {
+                    id: "movie_top1",
+                    type: "movie",
+                    title: "Побег из Шоушенка",
+                    poster: "/api/v1/images/tmdb/w500/cold_top_1.jpg",
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        }
+        return new Response(JSON.stringify({ status: "success", data: { items: [] } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      },
+      imageCache: mockImageCache,
+      routeDelayMs: 0,
+      imageDelayMs: 0,
+      maxImagesPerCycle: 2,
+    })
+
+    await prewarmer.runCycle()
+    const st = prewarmer.status()
+    assert.equal(st.lastSkippedImages, 3)
+    assert.equal(st.lastWarmedImages, 1)
+    assert.deepEqual(fetchedImages, ["/api/v1/images/tmdb/w500/cold_top_1.jpg"])
+    await prewarmer.stop()
+  })
 })
 
 describe("websocket hub: auth, presence, messenger & watch party 2.0", () => {

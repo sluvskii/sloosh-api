@@ -147,7 +147,9 @@ export async function rateLimitMiddleware(c: Context, next: Next): Promise<void 
   const key = `${uid ? `uid:${uid}` : `ip:${ip}`}:${routeBucket}`
 
   const redisRateLimit = adapters.rateLimit
-  if (redisRateLimit) {
+  // Static immutable TMDB image proxy runs at high burst concurrency (12-20 posters per screen);
+  // keep it on the zero-RTT in-memory sliding window so Redis latency never stalls poster delivery.
+  if (redisRateLimit && routeBucket !== "images:tmdb") {
     const result = await redisRateLimit.increment(key, windowMs)
     if (result) {
       if (result.count > max) {

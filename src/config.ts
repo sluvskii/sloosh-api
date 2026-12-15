@@ -8,7 +8,7 @@ export const config = {
     .filter(Boolean) as string[],
   tmdb: {
     baseUrl: "https://api.themoviedb.org/3",
-    imageBaseUrl: process.env.IMAGES_BASE_URL || "https://api.sloosh.workers.dev/api/v1/images/tmdb",
+    imageBaseUrl: process.env.IMAGES_BASE_URL || "https://api.slooshapp.ru/api/v1/images/tmdb",
     token: process.env.TMDB_TOKEN || "",
     defaultLanguage: process.env.DEFAULT_LANGUAGE || "ru-RU",
   },
