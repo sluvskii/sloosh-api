@@ -230,6 +230,7 @@ describe("rateLimitMiddleware: normalized buckets, anti-spoofing, internal SWR b
     const testApp = new Hono()
     testApp.use("/api/*", rateLimitMiddleware)
     testApp.get("/api/v1/popular", (c) => c.json({ ok: true }))
+    testApp.get("/api/v1/images/tmdb/:size/*", (c) => c.text("ok"))
 
     // Trusted internal revalidation -> 0 rate-limit charges
     const internal = await testApp.fetch(
@@ -254,7 +255,6 @@ describe("rateLimitMiddleware: normalized buckets, anti-spoofing, internal SWR b
     assert.deepEqual(seenKeys, ["ip:91.200.10.20:catalog"])
 
     // Static TMDB image proxy uses zero-RTT in-memory rate limiting (no Redis round-trip per poster)
-    testApp.get("/api/v1/images/tmdb/:size/*", (c) => c.text("ok"))
     const imgRes = await testApp.fetch(
       new Request("http://test/api/v1/images/tmdb/w500/poster.jpg", {
         headers: { "x-real-ip": "91.200.10.20" },
