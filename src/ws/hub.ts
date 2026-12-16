@@ -4,7 +4,7 @@ import { LRUCache } from "lru-cache"
 import { WebSocket, WebSocketServer } from "ws"
 import { config } from "../config"
 import { verifyFirebaseIdToken } from "../middleware/security"
-import { ensureWarmSwipeCandidates, getWarmSwipeCandidates } from "../services/prewarmer"
+import { ensureWarmSwipeCandidates, getWarmSwipeCandidates, matchesSwipeCategory } from "../services/prewarmer"
 import { getRuntimeAdapters } from "../services/runtimeAdapters"
 import {
   isValidDmChatId,
@@ -1168,7 +1168,8 @@ export class SlooshWebSocketHub {
           }
         }
         room.updatedAtMs = now
-        await this.saveWatchPartyRoom(room)
+        // The live room is authoritative. Broadcast this revision synchronously
+        // before another frame can replace room.playback during the Redis await.
 
         this.sendToWatchParty(
           partyId,
@@ -1188,6 +1189,7 @@ export class SlooshWebSocketHub {
           },
           client.id
         )
+        await this.saveWatchPartyRoom(room)
         return
       }
 
@@ -1240,7 +1242,7 @@ export class SlooshWebSocketHub {
             ? msg.category
             : "all"
 
-        let deck = normalizeSwipeDeck(msg.deck, 24)
+        let deck = normalizeSwipeDeck(msg.deck, 24).filter(item => matchesSwipeCategory(item, category))
         if (deck.length < 4) {
           deck = this.appFetch
             ? await ensureWarmSwipeCandidates(this.appFetch, category, 20)
@@ -1467,15 +1469,16 @@ export class SlooshWebSocketHub {
         }
 
         const category =
-          msg.category === "movie" || msg.category === "tv" || msg.category === "anime"
+          msg.category === "movie" || msg.category === "tv" || msg.category === "anime" || msg.category === "all"
             ? msg.category
             : room.swipe.category
 
         let deck = this.appFetch
           ? await ensureWarmSwipeCandidates(this.appFetch, category, 20)
           : getWarmSwipeCandidates(category, 20)
-        if (deck.length < 4 && room.swipe.deck.length > 0) {
-          deck = room.swipe.deck.slice().reverse()
+        if (deck.length < 4 && category === room.swipe.category) {
+          const previous = room.swipe.deck.filter(item => matchesSwipeCategory(item, category))
+          if (previous.length > deck.length) deck = previous.reverse()
         }
 
         const now = Date.now()

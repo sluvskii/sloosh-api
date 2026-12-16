@@ -64,27 +64,20 @@ export const PREWARM_ROUTES: ReadonlyArray<{ path: string; includePosters: boole
 // Shared warm snapshot used by Watch Party Swipe Rooms so opening a room costs 0 extra TMDB calls.
 const warmSwipeCandidates = new Map<string, SwipeMovieCandidate>()
 
+export function matchesSwipeCategory(item: SwipeMovieCandidate, category: "all" | "movie" | "tv" | "anime"): boolean {
+  if (category === "anime") {
+    return item.genres?.some(g => /^(аниме|anime)$/i.test(g.trim())) ?? false
+  }
+  return category === "all" || item.mediaType === category
+}
+
 export function getWarmSwipeCandidates(
   category: "all" | "movie" | "tv" | "anime" = "all",
   limit = 24
 ): SwipeMovieCandidate[] {
-  const all = Array.from(warmSwipeCandidates.values())
-  let filtered = all.filter((item) => {
-    if (category === "movie") return item.mediaType === "movie"
-    if (category === "tv") return item.mediaType === "tv"
-    if (category === "anime") {
-      return (item.genres || []).some((g) => g.toLowerCase().includes("аниме"))
-    }
-    return true
-  })
-  if (category === "anime" && filtered.length < 6) {
-    filtered = all.filter((item) =>
-      (item.genres || []).some((g) => g.toLowerCase().includes("аниме") || g.toLowerCase().includes("мульт"))
-    )
-  }
-  const source = filtered.length >= 6 ? filtered : all
-  // Shuffle deterministically-lightly using Fisher-Yates so repeated rooms get fresh order
-  const copy = source.slice()
+  // Keep short decks strict: ensureWarmSwipeCandidates uses their size to decide
+  // whether to fetch the selected category before returning it to both players.
+  const copy = Array.from(warmSwipeCandidates.values()).filter(item => matchesSwipeCategory(item, category))
   for (let i = copy.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1))
     ;[copy[i], copy[j]] = [copy[j], copy[i]]
@@ -180,7 +173,6 @@ function captureSwipeCandidatesFromPayload(payloadJson: unknown): void {
       ? item.genres
           .map((g: any) => (typeof g === "string" ? g : typeof g?.name === "string" ? g.name : ""))
           .filter(Boolean)
-          .slice(0, 4)
       : undefined
     const ratingVal = Number(item.rating ?? item.voteAverage ?? item.ratingTmdb ?? 0)
     const yearVal = Number(item.year ?? 0)

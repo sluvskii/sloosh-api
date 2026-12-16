@@ -20,6 +20,7 @@ const {
   CatalogPrewarmer,
   clearWarmSwipeCandidatesForTesting,
   getWarmSwipeCandidates,
+  ensureWarmSwipeCandidates,
 } = await import("../src/services/prewarmer")
 const {
   canonicalizeVoiceoverName,
@@ -387,6 +388,26 @@ describe("bounded cache prewarmer & internal trust", () => {
     const candidates = getWarmSwipeCandidates("all", 10)
     assert.ok(candidates.some((c) => c.id === "movie_102" && c.title === "Матрица"))
     await prewarmer.stop()
+  })
+
+  it("bootstraps a missing swipe category even with a full movie cache", async () => {
+    const calls: string[] = []
+    const fetchCatalog = async (req: Request) => {
+      const path = new URL(req.url).pathname
+      calls.push(path)
+      const tv = path.includes("/tv/")
+      if (path.includes("/anime")) return new Response(null, { status: 503 })
+      return Response.json({ items: Array.from({ length: tv ? 2 : 12 }, (_, i) => ({
+        id: i + 1, title: "Title " + i, type: tv ? "tv" : "movie", genres: ["мультфильм"],
+      })) })
+    }
+    await ensureWarmSwipeCandidates(fetchCatalog, "movie")
+    const series = await ensureWarmSwipeCandidates(fetchCatalog, "tv")
+    assert.equal(series.length, 2)
+    assert.ok(series.every(item => item.mediaType === "tv"))
+    assert.deepEqual(await ensureWarmSwipeCandidates(fetchCatalog, "anime"), [])
+    await ensureWarmSwipeCandidates(fetchCatalog, "movie")
+    assert.deepEqual(calls, ["/api/v1/movies/popular", "/api/v1/tv/popular", "/api/v1/anime"])
   })
 
   it("captures tmdb description into swipe card overview and separates anime from cartoons", async () => {
@@ -937,6 +958,63 @@ describe("websocket hub: auth, presence, messenger & watch party 2.0", () => {
       b.ws.close()
       c.ws.close()
     } finally {
+      await srv.cleanup()
+    }
+  })
+
+  it("never recycles a movie deck for TV and lets the host return to all", async () => {
+    const srv = await startTestWsServer()
+    try {
+      const host = await connectWs(srv.baseWsUrl, await tokenFor("alice"))
+      const partyId = "wp_reset_category"
+      const deck = Array.from({ length: 4 }, (_, i) => ({
+        id: "movie_" + i, mediaType: "movie", title: "Movie " + i,
+      }))
+      host.ws.send(JSON.stringify({ type: "wp:swipe:create", partyId, category: "movie", deck }))
+      const nextState = () => host.queue.nextWhere(m => m.type === "wp:swipe:state")
+      assert.equal((await nextState()).swipe.deck.length, 4)
+      for (const category of ["tv", "all"]) {
+        host.ws.send(JSON.stringify({ type: "wp:swipe:reset", partyId, category }))
+        const { swipe } = await nextState()
+        assert.equal(swipe.category, category)
+        if (category === "tv") assert.equal(swipe.deck.length, 0)
+      }
+    } finally {
+      await srv.cleanup()
+    }
+  })
+
+  it("broadcasts each playback command in sequence while Redis is busy", async () => {
+    const srv = await startTestWsServer()
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    try {
+      const a = await connectWs(srv.baseWsUrl, await tokenFor("alice"))
+      const b = await connectWs(srv.baseWsUrl, await tokenFor("bob"))
+      const partyId = "wp_fast_sync"
+      a.ws.send(JSON.stringify({ type: "wp:create", partyId, guestUid: "bob",
+        mediaId: "movie_500", mediaType: "movie", title: "Film" }))
+      await a.queue.nextWhere(m => m.type === "wp:state")
+      b.ws.send(JSON.stringify({ type: "wp:join", partyId }))
+      await b.queue.nextWhere(m => m.type === "wp:state")
+      const { kv } = createMemoryKvStore()
+      const save = kv.setJson
+      kv.setJson = async (key, value) => {
+        await save(key, value)
+        if (key.startsWith("wp:room:") && (value as any).playback.seq === 2) await blocked
+      }
+      setRuntimeAdapters({ kvStore: kv })
+      for (const actionType of ["play", "pause"]) {
+        a.ws.send(JSON.stringify({ type: "wp:sync", partyId, actionType,
+          isPlaying: actionType === "play", positionSec: 12 }))
+      }
+      const first = await b.queue.nextWhere(m => m.type === "wp:sync")
+      release()
+      const second = await b.queue.nextWhere(m => m.type === "wp:sync")
+      assert.deepEqual([first, second].map(m => [m.playback.seq, m.playback.actionType]),
+        [[2, "play"], [3, "pause"]])
+    } finally {
+      release()
       await srv.cleanup()
     }
   })
