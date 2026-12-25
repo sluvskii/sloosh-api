@@ -1,3 +1,4 @@
+import { marvelStudiosDarkPngBase64 } from "./brandLogoAssets"
 import { LRUCache } from "lru-cache"
 import { config } from "../config"
 import { searchKey } from "../search/text"
@@ -65,9 +66,13 @@ const pending = new Map<string, Promise<string | null>>()
 const MAX_CONCURRENT = 8
 
 // Source-reviewed exceptions only: each entry is either an approved alternate
-// TMDB path or an individually reviewed PNG embedded as base64. Empty by design.
+// TMDB path or an individually reviewed PNG embedded as base64.
+// Dark-specific exceptions are separate from the default, theme-neutral catalog.
 type BrandLogoOverride = { tmdbPath: string } | { pngBase64: string }
 const logoOverrides: Readonly<Record<string, BrandLogoOverride>> = {}
+const darkLogoOverrides: Readonly<Record<string, BrandLogoOverride>> = {
+  "company:420": { pngBase64: marvelStudiosDarkPngBase64 },
+}
 const MAX_OVERRIDE_BYTES = 512 * 1024
 
 export function decodeBrandLogoOverride(value: string): Uint8Array | undefined {
@@ -81,8 +86,9 @@ export function decodeBrandLogoOverride(value: string): Uint8Array | undefined {
   } catch { return undefined }
 }
 
-export function getBrandLogoPngOverride(kind: BrandKind, id: number): Uint8Array | undefined {
-  const override = logoOverrides[`${kind}:${id}`]
+export function getBrandLogoPngOverride(kind: BrandKind, id: number, appearance?: string): Uint8Array | undefined {
+  const key = `${kind}:${id}`
+  const override = (appearance === "dark" ? darkLogoOverrides[key] : undefined) ?? logoOverrides[key]
   return override && "pngBase64" in override ? decodeBrandLogoOverride(override.pngBase64) : undefined
 }
 function isLogoPath(value: unknown): value is string {

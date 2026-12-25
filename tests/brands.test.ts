@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { describe, it } from "node:test"
 import { categoriesRouter } from "../src/routes/categories"
 import { resolveBrandScope, brandLogoUrl, decodeBrandLogoOverride } from "../src/services/brands"
@@ -79,6 +80,42 @@ describe("brand catalog and TMDB logos", () => {
     assert.ok(decodeBrandLogoOverride(pixel))
     assert.equal(decodeBrandLogoOverride("PHN2Zz48L3N2Zz4="), undefined)
     assert.equal(decodeBrandLogoOverride("A".repeat(800000)), undefined)
+  })
+
+  it("serves only Marvel company 420 in the dark appearance without mixing the TMDB cache", async () => {
+    const original = globalThis.fetch
+    const calls: string[] = []
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input))
+      assert.equal(url.hostname, "api.themoviedb.org")
+      calls.push(url.pathname)
+      return Response.json({logo_path:"/original.png"})
+    }
+    try {
+      const p = paths("company", 420)
+      // Warm the default metadata cache first. Dark bytes must bypass it.
+      for (const suffix of ["", "?appearance=light&v=2"]) {
+        const original = await app.request(p + suffix)
+        assert.equal(original.status, 302)
+        assert.equal(original.headers.get("location"), "/api/v1/images/tmdb/w500/original.png")
+      }
+      const dark = await app.request(p + "?appearance=dark&v=2")
+      assert.equal(dark.status, 200)
+      assert.equal(dark.headers.get("content-type"), "image/png")
+      const png = Buffer.from(await dark.arrayBuffer())
+      assert.equal(createHash("sha256").update(png).digest("hex"), "349ea7caf377cde9932ab475240e0e60614b671d629f461723aa70062a72a22f")
+      assert.equal(png.readUInt32BE(16), 900)
+      assert.equal(png.readUInt32BE(20), 202)
+      assert.equal(png[25], 6) // RGBA, including transparent background
+      assert.equal((await app.request(p + "?appearance=light&v=2")).status, 302)
+      assert.equal(calls.filter(s => s === "/3/company/420").length, 1)
+      for (const path of [paths("network", 420), paths("company", 128064)]) {
+        const unchanged = await app.request(path + "?appearance=dark&v=2")
+        assert.equal(unchanged.status, 302)
+        assert.equal(unchanged.headers.get("location"), "/api/v1/images/tmdb/w500/original.png")
+      }
+      assert.equal(isPathCacheable(p), false)
+    } finally { globalThis.fetch = original }
   })
 
   it("public resolver coalesces upstream reads, caches negatives, and rejects arbitrary URLs", async () => {

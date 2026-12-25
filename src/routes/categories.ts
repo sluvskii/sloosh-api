@@ -72,7 +72,9 @@ categoriesRouter.get("/brand-logos/:kind/:id", async (c) => {
     return c.text("Invalid brand", 400)
   }
   try {
-    const override = getBrandLogoPngOverride(kind, id)
+    // Resolve the appearance before the theme-neutral TMDB path cache. The query
+    // is part of the image URL; v=2 lets clients invalidate old image caches.
+    const override = getBrandLogoPngOverride(kind, id, c.req.query("appearance"))
     if (override) {
       return new Response(override.buffer as ArrayBuffer, {
         headers: {
