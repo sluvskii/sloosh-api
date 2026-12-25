@@ -129,7 +129,8 @@ export function isPathCacheable(path: string): boolean {
     path.includes("/scrapers/") ||
     path.includes("/streams/") ||
     path.includes("/voiceovers") ||
-    path.startsWith("/api/v1/images/")
+    path.startsWith("/api/v1/images/") ||
+    /^\/api\/v[12]\/brand-logos\//.test(path)
   ) {
     return false
   }

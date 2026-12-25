@@ -1,4 +1,5 @@
 import { config } from "../config"
+import { resolveBrandScope } from "../services/brands"
 import { resolveCountryToken } from "./countries"
 import { fingerprint, decodeCursor, encodeCursor, type SearchCursor } from "./cursor"
 import { GENRE_KEYS, buildGenreParam, resolveGenreToken, resolveNumericGenre, type MediaBranch } from "./genres"
@@ -249,40 +250,19 @@ function resolveStudio(raw: string | undefined): ResolvedStudio | undefined {
   if (!raw) return undefined
   const token = raw.trim()
   if (!token) return undefined
-  const normalized = searchKey(token)
-
-  const known = config.studios.find(
-    (studio) =>
-      searchKey(studio.id) === normalized ||
-      searchKey(studio.slug) === normalized ||
-      searchKey(studio.name) === normalized ||
-      String(studio.tmdbCompanyId ?? "") === token ||
-      String(studio.tmdbNetworkId ?? "") === token,
-  )
-  if (known) {
+  const scope = resolveBrandScope(token)
+  if (scope) {
+    const known = scope.brand
+    const companyId = scope.kind === "company" ? scope.id : undefined
+    const networkId = scope.kind === "network" ? scope.id : undefined
     return {
-      id: known.id,
-      name: known.name,
-      slug: known.slug,
-      companyId: known.tmdbCompanyId ?? undefined,
-      networkId: known.tmdbNetworkId ?? undefined,
-      isNetwork: known.isNetwork,
+      id: known?.id ?? `${scope.kind}_${scope.id}`,
+      name: known?.name ?? `${scope.kind === "company" ? "Company" : "Network"} ${scope.id}`,
+      slug: known?.slug ?? `${scope.kind}-${scope.id}`,
+      companyId,
+      networkId,
+      isNetwork: scope.kind === "network",
     }
-  }
-
-  const explicitCompany = token.match(/^company:(\d+)$/i)
-  if (explicitCompany) {
-    const companyId = Number(explicitCompany[1])
-    return { id: `company_${companyId}`, name: `Company ${companyId}`, slug: `company-${companyId}`, companyId, isNetwork: false }
-  }
-  const explicitNetwork = token.match(/^network:(\d+)$/i)
-  if (explicitNetwork) {
-    const networkId = Number(explicitNetwork[1])
-    return { id: `network_${networkId}`, name: `Network ${networkId}`, slug: `network-${networkId}`, networkId, isNetwork: true }
-  }
-  if (/^\d+$/.test(token)) {
-    const companyId = Number(token)
-    return { id: `company_${companyId}`, name: `Company ${companyId}`, slug: `company-${companyId}`, companyId, isNetwork: false }
   }
 
   throw new SearchRequestError(

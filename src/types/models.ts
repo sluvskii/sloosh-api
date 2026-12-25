@@ -207,6 +207,8 @@ export interface CategoryItemDto {
   slug: string
   type: "movie" | "tv"
   backdrop: string | null
+  tmdbId?: number
+  logo?: string | null
 }
 
 export interface CategorySectionDto {

@@ -295,7 +295,8 @@ export async function securityMiddleware(c: Context, next: Next): Promise<void |
   }
 
   // Allow public image CDN proxy routes
-  if (c.req.path.startsWith("/api/v1/images/")) {
+  if (c.req.path.startsWith("/api/v1/images/") ||
+      (c.req.method === "GET" && /^\/api\/v[12]\/brand-logos\/(company|network)\/\d{1,10}$/.test(c.req.path))) {
     return next()
   }
 

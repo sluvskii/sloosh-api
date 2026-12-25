@@ -1,5 +1,6 @@
 import { Hono } from "hono"
 import { config } from "../config"
+import { BrandLogoBusy, brandLogoUrl, getBrandLogoPngOverride, parseBrandId, resolveBrandLogoPath, resolveBrandScope } from "../services/brands"
 import { tmdb, TmdbHttpError } from "../services/tmdb"
 import { listCache, detailsCache, getCached, setCached } from "../services/cache"
 import { applyOverridesToMediaResponseCopy, fetchRemoteOverridesIfNeeded } from "../services/overrides"
@@ -39,6 +40,8 @@ categoriesRouter.get("/categories", (c) => {
     slug: s.slug,
     type: "movie" as const,
     backdrop: null,
+    tmdbId: s.tmdbCompanyId,
+    logo: s.tmdbCompanyId ? brandLogoUrl("company", s.tmdbCompanyId) : null,
   }))
 
   const networks = config.studios.filter((s) => s.isNetwork).map((s) => ({
@@ -47,6 +50,8 @@ categoriesRouter.get("/categories", (c) => {
     slug: s.slug,
     type: "tv" as const,
     backdrop: null,
+    tmdbId: s.tmdbNetworkId,
+    logo: s.tmdbNetworkId ? brandLogoUrl("network", s.tmdbNetworkId) : null,
   }))
 
   const sections: CategorySectionDto[] = [
@@ -57,59 +62,64 @@ categoriesRouter.get("/categories", (c) => {
   return c.json({ status: "success", data: sections })
 })
 
+// Public image-only resolver. Redirect to existing immutable TMDB image proxy;
+// metadata gets its own finite cache and no-logo result is not permanent.
+categoriesRouter.get("/brand-logos/:kind/:id", async (c) => {
+  const kind = c.req.param("kind")
+  const id = parseBrandId(c.req.param("id"))
+  if ((kind !== "company" && kind !== "network") || !id) {
+    c.header("Cache-Control", "no-store")
+    return c.text("Invalid brand", 400)
+  }
+  try {
+    const override = getBrandLogoPngOverride(kind, id)
+    if (override) {
+      return new Response(override.buffer as ArrayBuffer, {
+        headers: {
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=3600, s-maxage=86400",
+          "X-Content-Type-Options": "nosniff",
+        },
+      })
+    }
+    const path = await resolveBrandLogoPath(kind, id)
+    if (!path) {
+      c.header("Cache-Control", "public, max-age=300, s-maxage=3600")
+      return c.text("Logo not found", 404)
+    }
+    c.header("Cache-Control", "public, max-age=3600, s-maxage=86400")
+    return c.redirect(`/api/v1/images/tmdb/w500${path}`, 302)
+  } catch (error) {
+    c.header("Cache-Control", "no-store")
+    if (error instanceof BrandLogoBusy) {
+      c.header("Retry-After", "1")
+      return c.text("Logo temporarily unavailable", 503)
+    }
+    return c.text("Logo temporarily unavailable", 502)
+  }
+})
+
 // GET /api/v1/collection/:id
 categoriesRouter.get("/collection/:id", async (c) => {
-  const idOrSlug = c.req.param("id").toLowerCase()
+  const scope = resolveBrandScope(c.req.param("id"))
+  if (!scope) return c.json({ status: "error", message: "Studio or collection not found" }, 404)
   const page = Math.min(Math.max(1, parseInt(c.req.query("page") || "1", 10) || 1), 500)
-
-  const studio = config.studios.find((s) => s.id === idOrSlug || s.slug === idOrSlug || String(s.tmdbCompanyId) === idOrSlug || String(s.tmdbNetworkId) === idOrSlug)
-
-  if (studio) {
-    const cacheKey = `collection:${studio.id}:${page}`
-    const cached = getCached<MediaResponse>(listCache, cacheKey)
-    if (cached) {
-      await fetchRemoteOverridesIfNeeded()
-      return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
-    }
-
-    try {
-      let result: MediaResponse
-      if (studio.isNetwork && studio.tmdbNetworkId) {
-        result = await tmdb.getByNetwork(studio.tmdbNetworkId, page)
-      } else if (studio.tmdbCompanyId) {
-        result = await tmdb.getByCompany(studio.tmdbCompanyId, page)
-      } else {
-        result = { results: [], items: [], page: 1, total_pages: 1, total_results: 0 }
-      }
-
-      setCached(listCache, cacheKey, result)
-      await fetchRemoteOverridesIfNeeded()
-      return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(result) })
-    } catch (err: any) {
-      return handleCategoryError(c, err)
-    }
+  const cacheKey = `collection:${scope.kind}:${scope.id}:${page}`
+  const cached = getCached<MediaResponse>(listCache, cacheKey)
+  if (cached) {
+    await fetchRemoteOverridesIfNeeded()
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
   }
-
-  // If numeric ID and not in studios list, check if it's a numeric company ID
-  const numId = parseInt(idOrSlug, 10)
-  if (!isNaN(numId) && numId > 0) {
-    const cacheKey = `collection:company:${numId}:${page}`
-    const cached = getCached<MediaResponse>(listCache, cacheKey)
-    if (cached) {
-      await fetchRemoteOverridesIfNeeded()
-      return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(cached) })
-    }
-    try {
-      const result = await tmdb.getByCompany(numId, page)
-      setCached(listCache, cacheKey, result)
-      await fetchRemoteOverridesIfNeeded()
-      return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(result) })
-    } catch (err: any) {
-      return handleCategoryError(c, err)
-    }
+  try {
+    const result = scope.kind === "network"
+      ? await tmdb.getByNetwork(scope.id, page)
+      : await tmdb.getByCompany(scope.id, page)
+    setCached(listCache, cacheKey, result)
+    await fetchRemoteOverridesIfNeeded()
+    return c.json({ status: "success", data: applyOverridesToMediaResponseCopy(result) })
+  } catch (err: any) {
+    return handleCategoryError(c, err)
   }
-
-  return c.json({ status: "error", message: `Studio or collection '${idOrSlug}' not found` }, 404)
 })
 
 // GET /api/v1/media/:type/:id/related/studio
@@ -146,6 +156,9 @@ categoriesRouter.get("/media/:type/:id/related/studio", async (c) => {
             results: otherItems,
             items: otherItems,
             label: firstNetwork.name,
+            tmdbId: firstNetwork.id,
+            type: "tv",
+            logo: brandLogoUrl("network", firstNetwork.id),
             page: response.page,
             totalPages: response.total_pages,
             total_pages: response.total_pages,
@@ -183,6 +196,9 @@ categoriesRouter.get("/media/:type/:id/related/studio", async (c) => {
         results: otherItems,
         items: otherItems,
         label: companyName,
+        tmdbId: companyId,
+        type: "movie",
+        logo: brandLogoUrl("company", companyId),
         page: response.page,
         totalPages: response.total_pages,
         total_pages: response.total_pages,

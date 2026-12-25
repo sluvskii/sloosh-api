@@ -54,6 +54,9 @@ export function resolveRateLimitRule(path: string): RateLimitRule {
   if (normalized.includes("/scrapers/")) {
     return { bucket: "scrapers", max: 20, windowMs: 60_000 }
   }
+  if (normalized.startsWith("/brand-logos/")) {
+    return { bucket: "brand-logos", max: 120, windowMs: 60_000 }
+  }
   if (normalized.startsWith("/images/tmdb/")) {
     // Generous limit to prevent false 429s for users sharing carrier CGNAT / Wi-Fi
     return { bucket: "images:tmdb", max: 3000, windowMs: 60_000 }
