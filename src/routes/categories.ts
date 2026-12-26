@@ -73,7 +73,8 @@ categoriesRouter.get("/brand-logos/:kind/:id", async (c) => {
   }
   try {
     // Resolve the appearance before the theme-neutral TMDB path cache. The query
-    // is part of the image URL; v=2 lets clients invalidate old image caches.
+    // is part of the image URL; the v query parameter lets clients invalidate old
+    // image caches. It is not a feature gate: every explicit appearance works.
     const override = getBrandLogoPngOverride(kind, id, c.req.query("appearance"))
     if (override) {
       return new Response(override.buffer as ArrayBuffer, {

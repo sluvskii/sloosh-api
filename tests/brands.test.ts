@@ -118,6 +118,69 @@ describe("brand catalog and TMDB logos", () => {
     } finally { globalThis.fetch = original }
   })
 
+  it("serves six exact approved appearance PNGs without altering default logos or other brands", async () => {
+    const original = globalThis.fetch
+    const calls: string[] = []
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input))
+      assert.equal(url.hostname, "api.themoviedb.org")
+      calls.push(url.pathname)
+      return Response.json({logo_path:"/original.png"})
+    }
+    const variants = [
+      { id: 4, appearance: "dark", width: 1400, height: 201, sha: "1dc98cd0328e355a5836c694ee4d1c883fcd6bac9b630af2cd0d9334201f3289" },
+      { id: 4, appearance: "light", width: 1400, height: 201, sha: "e250c4a706288acb656eabc8afd6f92660df3c112ce3bca7f32cd301c8c46632" },
+      { id: 127928, appearance: "dark", width: 1400, height: 453, sha: "38e455d7d287637e5be18cde52f6cd31ae066d38c4346f025befac5bb9a4f0dd" },
+      { id: 127928, appearance: "light", width: 1400, height: 453, sha: "4276f0542cda6250f4422ee6871b6e387db00ae10089255a2cc2ea287a5cb2f5" },
+      { id: 521, appearance: "dark", width: 1000, height: 90, sha: "f3425a9ce141522c12dfcbeb6b97244905f966813b9c3ba1ece1663d83276750" },
+      { id: 521, appearance: "light", width: 1000, height: 90, sha: "d9e691aa80566774f5bac18d26b3790cfca1d40528aa32d758036eb62f416c08" },
+    ]
+    try {
+      // Populate the unqualified TMDB cache before asking for the same brand in both themes.
+      for (const id of [4, 127928, 521]) {
+        const response = await app.request(paths("company", id))
+        assert.equal(response.status, 302)
+        assert.equal(response.headers.get("location"), "/api/v1/images/tmdb/w500/original.png")
+      }
+      for (const variant of variants) {
+        const path = paths("company", variant.id)
+        // v is a client cache buster, not a feature flag; older callers remain supported.
+        for (const suffix of ["&v=3", "&v=2", ""]) {
+          const response = await app.request(path + "?appearance=" + variant.appearance + suffix)
+          assert.equal(response.status, 200)
+          assert.equal(response.headers.get("content-type"), "image/png")
+          assert.match(response.headers.get("cache-control") || "", /public/)
+          const png = Buffer.from(await response.arrayBuffer())
+          assert.equal(createHash("sha256").update(png).digest("hex"), variant.sha)
+          assert.equal(png.readUInt32BE(16), variant.width)
+          assert.equal(png.readUInt32BE(20), variant.height)
+          assert.equal(png[25], 6)
+        }
+        assert.equal((await app.request(path)).status, 302)
+        assert.equal((await app.request(path + "?appearance=default&v=3")).status, 302)
+        assert.equal(calls.filter(s => s === "/3/company/" + variant.id).length, 1)
+      }
+      for (const id of [4, 127928, 521]) {
+        for (const appearance of ["dark", "light"]) {
+          // Numeric collisions are separate typed identities.
+          const response = await app.request(paths("network", id) + "?appearance=" + appearance + "&v=3")
+          assert.equal(response.status, 302)
+          assert.equal(response.headers.get("location"), "/api/v1/images/tmdb/w500/original.png")
+        }
+      }
+      for (const appearance of ["dark", "light"]) {
+        const response = await app.request(paths("company", 128064) + "?appearance=" + appearance + "&v=3")
+        assert.equal(response.status, 302)
+      }
+      // The former dark-only Marvel override keeps its exact content and semantics.
+      const marvel = await app.request(paths("company", 420) + "?appearance=dark&v=3")
+      assert.equal(marvel.status, 200)
+      assert.equal(createHash("sha256").update(Buffer.from(await marvel.arrayBuffer())).digest("hex"),
+        "349ea7caf377cde9932ab475240e0e60614b671d629f461723aa70062a72a22f")
+      assert.equal((await app.request(paths("company", 420) + "?appearance=light&v=3")).status, 302)
+    } finally { globalThis.fetch = original }
+  })
+
   it("public resolver coalesces upstream reads, caches negatives, and rejects arbitrary URLs", async () => {
     const original = globalThis.fetch
     const calls: string[] = []

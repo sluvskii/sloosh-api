@@ -1,3 +1,9 @@
+import { paramountWordmarkDarkPngBase64 } from "./approvedBrandLogoAssets/paramountWordmarkDark"
+import { paramountWordmarkLightPngBase64 } from "./approvedBrandLogoAssets/paramountWordmarkLight"
+import { twentiethCenturyStudiosDarkPngBase64 } from "./approvedBrandLogoAssets/twentiethCenturyStudiosDark"
+import { twentiethCenturyStudiosLightPngBase64 } from "./approvedBrandLogoAssets/twentiethCenturyStudiosLight"
+import { dreamworksDarkPngBase64 } from "./approvedBrandLogoAssets/dreamworksDark"
+import { dreamworksLightPngBase64 } from "./approvedBrandLogoAssets/dreamworksLight"
 import { marvelStudiosDarkPngBase64 } from "./brandLogoAssets"
 import { LRUCache } from "lru-cache"
 import { config } from "../config"
@@ -67,11 +73,19 @@ const MAX_CONCURRENT = 8
 
 // Source-reviewed exceptions only: each entry is either an approved alternate
 // TMDB path or an individually reviewed PNG embedded as base64.
-// Dark-specific exceptions are separate from the default, theme-neutral catalog.
+// Appearance-specific exceptions are separate from the default, theme-neutral catalog.
 type BrandLogoOverride = { tmdbPath: string } | { pngBase64: string }
 const logoOverrides: Readonly<Record<string, BrandLogoOverride>> = {}
 const darkLogoOverrides: Readonly<Record<string, BrandLogoOverride>> = {
   "company:420": { pngBase64: marvelStudiosDarkPngBase64 },
+  "company:4": { pngBase64: paramountWordmarkDarkPngBase64 },
+  "company:127928": { pngBase64: twentiethCenturyStudiosDarkPngBase64 },
+  "company:521": { pngBase64: dreamworksDarkPngBase64 },
+}
+const lightLogoOverrides: Readonly<Record<string, BrandLogoOverride>> = {
+  "company:4": { pngBase64: paramountWordmarkLightPngBase64 },
+  "company:127928": { pngBase64: twentiethCenturyStudiosLightPngBase64 },
+  "company:521": { pngBase64: dreamworksLightPngBase64 },
 }
 const MAX_OVERRIDE_BYTES = 512 * 1024
 
@@ -88,7 +102,10 @@ export function decodeBrandLogoOverride(value: string): Uint8Array | undefined {
 
 export function getBrandLogoPngOverride(kind: BrandKind, id: number, appearance?: string): Uint8Array | undefined {
   const key = `${kind}:${id}`
-  const override = (appearance === "dark" ? darkLogoOverrides[key] : undefined) ?? logoOverrides[key]
+  const appearanceOverride = appearance === "dark" ? darkLogoOverrides[key]
+    : appearance === "light" ? lightLogoOverrides[key]
+    : undefined
+  const override = appearanceOverride ?? logoOverrides[key]
   return override && "pngBase64" in override ? decodeBrandLogoOverride(override.pngBase64) : undefined
 }
 function isLogoPath(value: unknown): value is string {
