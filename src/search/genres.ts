@@ -59,6 +59,12 @@ export const GENRE_DEFINITIONS: GenreDefinition[] = [
   { key: "reality", aliases: ["реалити-шоу", "реалити", "reality"], tv: "10764" },
   { key: "talk", aliases: ["ток-шоу", "ток шоу", "talk", "talk show"], tv: "10767" },
   { key: "soap", aliases: ["мыльная опера", "soap", "soap opera"], tv: "10766" },
+  // The wordmark discovery catalog needs the actual TMDB branch without
+  // FILM/TV_SERIES (those type scopes deliberately exclude animation).
+  // Keep the older "детский"/"история" aliases and numeric behavior intact:
+  // old clients can still request family movies or legacy mixed history.
+  { key: "kids_tv", aliases: ["kids_tv"], tv: "10762" },
+  { key: "history_movie", aliases: ["history_movie"], movie: "36" },
 ]
 
 const ALIAS_TO_KEY = new Map<string, string>()

@@ -74,6 +74,42 @@ describe("discover: trigger and scope", () => {
     assert.equal(tvParams["primary_release_date.gte"], undefined)
   })
 
+  it("discovers TV Kids including animation, not family movies or ordinary TV family", async () => {
+    catalog.fixtures.push(
+      { id: 10001, type: "tv", title: "Kids animation", genreIds: [10762, 16], popularity: 90000 },
+      { id: 10002, type: "tv", title: "Kids live action", genreIds: [10762], popularity: 89999 },
+      { id: 10003, type: "movie", title: "Family movie", genreIds: [10751], popularity: 90001 },
+      { id: 10004, type: "tv", title: "Family series", genreIds: [10751], popularity: 90002 },
+    )
+    const data = await discover({ genres: "kids_tv" })
+    assert.deepEqual(data.meta.branches, ["tv"])
+    assert.equal(paramsFor("/discover/movie").length, 0)
+    assert.ok(paramsFor("/discover/tv").length > 0)
+    for (const params of paramsFor("/discover/tv")) {
+      assert.equal(params.with_genres, "10762")
+      assert.equal(params.without_genres, undefined)
+    }
+    assert.deepEqual(data.results.map((item) => item.id).sort(), ["10001", "10002"])
+    assert.ok(data.results.every((item) => item.type === "tv"))
+  })
+
+  it("discovers only movie History, retaining animated historical films", async () => {
+    catalog.fixtures.push(
+      { id: 10011, type: "movie", title: "Historical animation", genreIds: [36, 16], popularity: 90000 },
+      { id: 10012, type: "movie", title: "History film", genreIds: [36], popularity: 89999 },
+      { id: 10013, type: "tv", title: "Legacy history TV", genreIds: [36], popularity: 90002 },
+    )
+    const data = await discover({ genres: "history_movie" })
+    assert.deepEqual(data.meta.branches, ["movie"])
+    assert.equal(paramsFor("/discover/tv").length, 0)
+    for (const params of paramsFor("/discover/movie")) {
+      assert.equal(params.with_genres, "36")
+      assert.equal(params.without_genres, undefined)
+    }
+    assert.deepEqual(data.results.map((item) => item.id).sort(), ["10011", "10012", "18"])
+    assert.ok(data.results.every((item) => item.type === "movie"))
+  })
+
   it("applies the studio scope per branch", async () => {
     const network = await discover({ studio: "netflix", type: "ALL" })
     assert.deepEqual(network.meta.branches, ["tv"])

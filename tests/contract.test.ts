@@ -93,6 +93,44 @@ describe("search contract: parsing and validation", () => {
     assert.ok(query.warnings.some((warning) => warning.code === "genre_scope_reduced"))
   })
 
+  it("routes all 25 discoverable genre wordmarks through exact existing or branch-only genre aliases", () => {
+    const expected: Array<[string, string | undefined, string | undefined]> = [
+      ["Боевик", "28", "10759"], ["Комедия", "35", "35"], ["Драма", "18", "18"],
+      ["Фантастика", "878", "10765"], ["Триллер", "53", "53"], ["Ужасы", "27", "27"],
+      ["Детектив", "9648", "9648"], ["Мелодрама", "10749", "10749"], ["Приключения", "12", "10759"],
+      ["Фэнтези", "14", "10765"], ["Мультфильм", "16", "16"], ["Криминал", "80", "80"],
+      ["Семейный", "10751", "10751"], ["Аниме", "16", "16"],
+      ["Документальный", "99", "99"], ["history_movie", "36", undefined],
+      ["Музыка", "10402", undefined], ["Военный", "10752", "10768"], ["Вестерн", "37", "37"],
+      ["Телефильм", "10770", undefined], ["kids_tv", undefined, "10762"],
+      ["Реалити", undefined, "10764"], ["Ток-шоу", undefined, "10767"],
+      ["Новости", undefined, "10763"], ["Мыльная опера", undefined, "10766"],
+    ]
+    for (const [genres, movie, tv] of expected) {
+      const query = parse({ genres })
+      assert.equal(query.genreParamByBranch.movie, movie, genres)
+      assert.equal(query.genreParamByBranch.tv, tv, genres)
+      assert.deepEqual(query.branches, [...(movie ? ["movie"] : []), ...(tv ? ["tv"] : [])], genres)
+      assert.equal(query.typeParam, undefined, "Do not exclude animation by selecting a live-action type")
+    }
+    assert.equal(parse({ genres: "Аниме" }).animeOnly, true)
+  })
+
+  it("preserves old kids/history aliases and numeric ids without sharing new branch-only cache keys", () => {
+    const oldKids = parse({ genres: "детский" })
+    const oldHistory = parse({ genres: "история" })
+    assert.deepEqual(oldKids.branches, ["movie", "tv"])
+    assert.deepEqual(oldKids.genreParamByBranch, { movie: "10751", tv: "10762" })
+    assert.deepEqual(oldHistory.branches, ["movie", "tv"])
+    assert.deepEqual(oldHistory.genreParamByBranch, { movie: "36", tv: "36" })
+    assert.deepEqual(parse({ genres: "10762" }).genreKeys, ["kids"])
+    assert.deepEqual(parse({ genres: "36" }).genreKeys, ["history"])
+    assert.notEqual(searchCacheKey(oldKids), searchCacheKey(parse({ genres: "kids_tv" })))
+    assert.notEqual(searchCacheKey(oldHistory), searchCacheKey(parse({ genres: "history_movie" })))
+    assert.throws(() => parse({ genres: "kids_tv", type: "FILM" }), /не поддерживаются/)
+    assert.throws(() => parse({ genres: "history_movie", type: "TV_SERIES" }), /не поддерживаются/)
+  })
+
   it("widens FILM/CARTOON with an explicit animation genre instead of failing", () => {
     const film = parse({ type: "FILM", genres: "мультфильм" })
     assert.equal(film.allowAnimation, true)
