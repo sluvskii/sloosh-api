@@ -740,7 +740,7 @@ describe("mediaRouter & overrides: non-404 no cross-media poisoning, typed isola
     process.env.ALLOHA_TOKEN = "test-alloha-token-123"
 
     let tmdbMovieCalls = 0
-    let allohaMode: "ok" | "fail" = "ok"
+    let allohaMode: "ok" | "fail" | "not-found" = "ok"
 
     // Pre-seed detailsCache with raw TMDB details (no `ids`/`alloha`) as image proxies do
     detailsCache.set("movie:v6:88801", {
@@ -748,6 +748,19 @@ describe("mediaRouter & overrides: non-404 no cross-media poisoning, typed isola
       title: "Warm Movie",
       type: "movie",
       externalIds: { tmdb: 88801 },
+    })
+
+    detailsCache.set("tv:v6:88803", {
+      id: "88803",
+      title: "Warm Series",
+      type: "tv",
+      externalIds: { tmdb: 88803 },
+    })
+    detailsCache.set("movie:v6:88804", {
+      id: "88804",
+      title: "Film without a matching source",
+      type: "movie",
+      externalIds: { tmdb: 88804 },
     })
 
     globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -758,6 +771,11 @@ describe("mediaRouter & overrides: non-404 no cross-media poisoning, typed isola
       if (url.includes("api.alloha.tv")) {
         if (allohaMode === "fail") {
           return new Response("Service Unavailable", { status: 503 })
+        }
+        if (allohaMode === "not-found") {
+          return new Response(JSON.stringify({status: "error", error_info: "not movie"}), {
+            status: 200, headers: { "Content-Type": "application/json" },
+          })
         }
         return new Response(
           JSON.stringify({
@@ -785,6 +803,7 @@ describe("mediaRouter & overrides: non-404 no cross-media poisoning, typed isola
     const testApp = new Hono()
     testApp.use("/api/*", createResponseCacheMiddleware((req) => Promise.resolve(testApp.fetch(req))))
     testApp.route("/api/v1", mediaRouter)
+    testApp.route("/api/v2", mediaRouter)
 
     try {
       // 1. Warmed detailsCache entry without `ids` MUST still attach Alloha/ids/externalIds.kp without extra TMDB call
@@ -797,16 +816,69 @@ describe("mediaRouter & overrides: non-404 no cross-media poisoning, typed isola
       assert.equal("degraded" in (bodyOk.data.alloha || {}), false)
       assert.equal(resOk.headers.get("x-sloosh-short-ttl"), null)
       assert.equal(tmdbMovieCalls, 0)
+      const healthyAlias = await testApp.request("/api/v2/movie/88801")
+      assert.equal(healthyAlias.status, 200)
+      assert.deepEqual(await healthyAlias.json(), bodyOk)
+      const healthyAliasEntry = store.get("e0:/api/v2/movie/88801")!
+      assert.equal((healthyAliasEntry.freshUntil - healthyAliasEntry.storedAt) / 1000, 7200)
 
       // 2. When Alloha fails with 503, response is cached in Redis with short 60s TTL (not 7200s!) and leaks no internal header
       allohaMode = "fail"
       const resDegraded = await testApp.fetch(new Request("http://test/api/v1/movie/88802"))
       assert.equal(resDegraded.status, 200)
       assert.equal(resDegraded.headers.get("x-sloosh-short-ttl"), null)
+      const originalDegraded = await resDegraded.json()
       const entry = store.get("e0:/api/v1/movie/88802")
       assert.ok(entry)
       const freshDurationSec = Math.round((entry.freshUntil - entry.storedAt) / 1000)
       assert.equal(freshDurationSec, 60)
+      for (const path of ["/api/v2/movie/88802", "/api/v1/media/88802"]) {
+        const alias = await testApp.request(path)
+        assert.equal(alias.status, 200)
+        assert.deepEqual(await alias.json(), originalDegraded)
+        assert.equal(alias.headers.get("x-sloosh-short-ttl"), null)
+        const entry = store.get("e0:" + path)!
+        assert.equal((entry.freshUntil - entry.storedAt) / 1000, 60)
+        assert.equal((entry.staleUntil - entry.storedAt) / 1000, 300)
+        assert.equal("degraded" in JSON.parse(entry.body).data, false)
+      }
+      assert.equal(tmdbMovieCalls, 1)
+      // TV/image-warmed entries take exactly the same policy across different API aliases.
+      const warmTv = await testApp.request("/api/v1/tv/88803")
+      assert.equal(warmTv.status, 200)
+      const tvBody = await warmTv.json() as any
+      assert.equal(tvBody.data.ids.tmdb, 88803)
+      assert.equal(tvBody.data.alloha, undefined)
+      for (const path of ["/api/v2/tv/88803", "/api/v1/media/88803?type=tv"]) {
+        const alias = await testApp.request(path)
+        assert.equal(alias.status, 200)
+        assert.deepEqual(await alias.json(), tvBody)
+        const entry = store.get("e0:" + path)!
+        assert.equal((entry.freshUntil - entry.storedAt) / 1000, 60)
+        assert.equal((entry.staleUntil - entry.storedAt) / 1000, 300)
+      }
+      // A genuine absence of a matching source is not an upstream outage.
+      allohaMode = "not-found"
+      const missingSource = await testApp.request("/api/v1/movie/88804")
+      assert.equal(missingSource.status, 200)
+      const noSourceBody = await missingSource.json() as any
+      assert.equal(noSourceBody.data.alloha, undefined)
+      const missingAlias = await testApp.request("/api/v2/movie/88804")
+      assert.equal(missingAlias.status, 200)
+      assert.deepEqual(await missingAlias.json(), noSourceBody)
+      for (const path of ["/api/v1/movie/88804", "/api/v2/movie/88804"]) {
+        const entry = store.get("e0:" + path)!
+        assert.equal((entry.freshUntil - entry.storedAt) / 1000, 7200)
+      }
+      // A recovered entry is not accidentally left on a short TTL.
+      detailsCache.delete("movie:v6:88802")
+      allohaMode = "ok"
+      const recovered = await testApp.request("/api/v2/media/88802")
+      assert.equal(recovered.status, 200)
+      const normal = store.get("e0:/api/v2/media/88802")!
+      assert.equal((normal.freshUntil - normal.storedAt) / 1000, 7200)
+      assert.ok(JSON.parse(normal.body).data.alloha)
+
     } finally {
       if (origAllohaToken !== undefined) process.env.ALLOHA_TOKEN = origAllohaToken
       else delete process.env.ALLOHA_TOKEN

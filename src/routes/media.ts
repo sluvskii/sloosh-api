@@ -313,6 +313,9 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
 })
 
 // Helper to attach Alloha streams & normalized IDs with fast, leak-free timeout guard
+// Cache provenance belongs to this process-local DTO, never to the public JSON shape.
+const degradedDetailEntries = new WeakSet<MediaDetailsDto>()
+
 async function attachAllohaAndIds(
   details: MediaDetailsDto,
   tmdbId: number,
@@ -366,7 +369,10 @@ async function attachAllohaAndIds(
     imdb: details.externalIds?.imdb || undefined,
     kp: details.externalIds?.kp || undefined,
   }
-  return { degraded: Boolean(timedOut || allohaInfo.degraded) && !details.alloha }
+  const degraded = Boolean(timedOut || allohaInfo.degraded) && !details.alloha
+  if (degraded) degradedDetailEntries.add(details)
+  else degradedDetailEntries.delete(details)
+  return { degraded }
 }
 
 interface DetailsLookupOutcome {
@@ -382,7 +388,7 @@ async function handleTvDetails(id: number, isKp: boolean): Promise<DetailsLookup
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
   if (cached) {
     if (cached.ids) {
-      return { details: cloneDetailsWithOverrides(cached), degraded: false }
+      return { details: cloneDetailsWithOverrides(cached), degraded: degradedDetailEntries.has(cached) }
     }
     // Reusing raw TMDB details warmed by image proxies / categories without skipping Alloha & IDs
     const enriched: MediaDetailsDto = {
@@ -447,7 +453,7 @@ async function handleMovieDetails(id: number, isKp: boolean): Promise<DetailsLoo
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
   if (cached) {
     if (cached.ids) {
-      return { details: cloneDetailsWithOverrides(cached), degraded: false }
+      return { details: cloneDetailsWithOverrides(cached), degraded: degradedDetailEntries.has(cached) }
     }
     // Reusing raw TMDB details warmed by image proxies / categories without skipping Alloha & IDs
     const enriched: MediaDetailsDto = {
