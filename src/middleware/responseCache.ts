@@ -47,6 +47,19 @@ function buildCanonicalRequestKey(rawUrl: string): string {
 }
 
 /**
+ * Older releases could serve and persist the wrong title under an explicit KP
+ * URL. Fence only those affected keys; old entries expire naturally and every
+ * unrelated cache family, rate limit, vote and global epoch remains untouched.
+ */
+function identityCacheNamespace(path: string): string {
+  let decodedPath = path
+  try { decodedPath = decodeURIComponent(path) } catch { /* malformed URL */ }
+  return /^\/api\/v[12]\/(?:movie|tv|media)\/kp_[^/]+(?:\/|$)/.test(decodedPath) ||
+    /^\/api\/v[12]\/media\/(?:tv|movie)\/kp_[^/]+(?:\/|$)/.test(decodedPath)
+    ? "kp-identity-v1:" : ""
+}
+
+/**
  * Deterministic fast weak ETag (dual FNV-1a 32-bit + length), Web-standard (zero Node imports).
  */
 export function computeWeakEtag(body: string): string {
@@ -196,7 +209,7 @@ export function createResponseCacheMiddleware(
 
     const epoch = await adapter.getEpoch().catch(() => "0")
     const canonicalPath = buildCanonicalRequestKey(c.req.url)
-    const cacheKey = `e${epoch}:${canonicalPath}`
+    const cacheKey = `e${epoch}:${identityCacheNamespace(c.req.path)}${canonicalPath}`
     const now = Date.now()
 
     let staleCandidate: CachedHttpEntry | null = null

@@ -1,3 +1,5 @@
+import { isLegacyStreamTokenDistributionDisabled } from "./ops/stream-token-policy"
+
 export const config = {
   port: parseInt(process.env.PORT || "3000", 10),
   firebaseProjectId: (process.env.FIREBASE_PROJECT_ID || "sloosh-77434").trim(),
@@ -15,7 +17,7 @@ export const config = {
   alloha: {
     baseUrl: "https://api.alloha.tv",
     // Set DISABLE_CLIENT_STREAM_TOKENS=true in Vercel env after clients migrate to /api/v1/streams/alloha
-    disableClientTokenDistribution: process.env.DISABLE_CLIENT_STREAM_TOKENS === "true",
+    disableClientTokenDistribution: isLegacyStreamTokenDistributionDisabled(process.env.DISABLE_CLIENT_STREAM_TOKENS),
     token: (process.env.ALLOHA_TOKEN || "").trim(),
     get backupTokens(): string[] {
       const fromComma = (process.env.ALLOHA_BACKUP_TOKENS || "")

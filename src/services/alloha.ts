@@ -67,7 +67,7 @@ export class AllohaTokenPool {
       return
     }
     this.failedTokens.set(token, Date.now() + this.cooldownMs)
-    console.warn(`[AllohaTokenPool] Token ...${token.slice(-6)} marked failed for 5m cooldown`)
+    console.warn("[AllohaTokenPool] Provider credential marked failed for 5m cooldown")
   }
 
   markSuccess(token: string): void {
@@ -407,14 +407,26 @@ export async function resolveTmdbInfoByKp(kpId: number): Promise<{
     try {
       const result = await queryAlloha({ kp: kpId })
       const res = result.response
-      if (!res?.data?.id_tmdb) {
+      if (res?.data?.id_tmdb == null || ["", "0"].includes(String(res.data.id_tmdb))) {
         if (result.usedToken) {
           kpToTmdbCache.set(kpId, { tmdbId: null, isTv: false }, { ttl: 1000 * 60 * 60 * 2 })
         }
         return null
       }
-      const isTv = res.data.category === 2 || (res.data.seasons_count !== undefined && res.data.seasons_count > 0)
-      const resolved = { tmdbId: res.data.id_tmdb, isTv }
+      // Providers can serialize numeric IDs as strings. Validate before persisting a
+      // mapping, and reject a response for a different KP title rather than trusting it.
+      // Malformed/mismatched responses are transient, not authoritative 404s.
+      const positiveId = (value: unknown) => {
+        if (typeof value !== "number" && (typeof value !== "string" || !/^\d+$/.test(value))) return null
+        const n = Number(value)
+        return Number.isSafeInteger(n) && n > 0 ? n : null
+      }
+      const mappedTmdbId = positiveId(res.data.id_tmdb)
+      if (!mappedTmdbId || (res.data.id_kp != null && positiveId(res.data.id_kp) !== kpId)) {
+        return null
+      }
+      const isTv = Number(res.data.category) === 2 || (res.data.seasons_count !== undefined && res.data.seasons_count > 0)
+      const resolved = { tmdbId: mappedTmdbId, isTv }
       kpToTmdbCache.set(kpId, resolved)
       return resolved
     } finally {

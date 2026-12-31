@@ -1,3 +1,4 @@
+import { parseMediaRouteId, requireKpIdentity } from "../services/typedKpIdentity"
 import { Hono } from "hono"
 import { config } from "../config"
 import { BrandLogoBusy, brandLogoUrl, getBrandLogoPngOverride, parseBrandId, resolveBrandLogoPath, resolveBrandScope } from "../services/brands"
@@ -128,15 +129,16 @@ categoriesRouter.get("/collection/:id", async (c) => {
 // GET /api/v1/media/:type/:id/related/studio
 categoriesRouter.get("/media/:type/:id/related/studio", async (c) => {
   const type = c.req.param("type") === "tv" ? "tv" : "movie"
-  const rawId = c.req.param("id").replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  const id = parseInt(rawId, 10)
+  const routeId = c.req.param("id")
+  const parsedId = parseMediaRouteId(routeId)
   const page = Math.min(Math.max(1, parseInt(c.req.query("page") || "1", 10) || 1), 500)
 
-  if (isNaN(id)) {
+  if (isNaN(parsedId)) {
     return c.json({ status: "error", message: "Invalid ID" }, 400)
   }
 
   try {
+    const id = routeId.startsWith("kp_") ? (await requireKpIdentity(parsedId, type)).tmdbId : parsedId
     let companyId: number | null = null
     let companyName = ""
 
@@ -216,13 +218,14 @@ categoriesRouter.get("/media/:type/:id/related/studio", async (c) => {
 
 // GET /api/v1/media/movie/:id/collection
 categoriesRouter.get("/media/movie/:id/collection", async (c) => {
-  const rawId = c.req.param("id").replace(/^(tmdb_|kp_|movie_)/, "")
-  const id = parseInt(rawId, 10)
-  if (isNaN(id)) {
+  const routeId = c.req.param("id")
+  const parsedId = routeId.startsWith("kp_") ? parseMediaRouteId(routeId) : parseInt(routeId.replace(/^(tmdb_|movie_)/, ""), 10)
+  if (isNaN(parsedId)) {
     return c.json({ status: "error", message: "Invalid movie ID" }, 400)
   }
 
   try {
+    const id = routeId.startsWith("kp_") ? (await requireKpIdentity(parsedId, "movie")).tmdbId : parsedId
     const movie = await getCachedDetails(id, "movie")
     if (movie.collection) {
       return c.json({ status: "success", data: movie.collection })

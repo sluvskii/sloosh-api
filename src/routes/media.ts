@@ -1,3 +1,4 @@
+import { parseMediaRouteId, requireKpIdentity } from "../services/typedKpIdentity"
 import { Hono } from "hono"
 import { tmdb, TmdbHttpError, clearTmdbSubrequestCache } from "../services/tmdb"
 import { resolveAlloha, resolveTmdbInfoByKp } from "../services/alloha"
@@ -175,8 +176,7 @@ mediaRouter.get("/anime", async (c) => {
 mediaRouter.get("/tv/:id/season/:season", async (c) => {
   const origId = c.req.param("id")
   const isKp = origId.startsWith("kp_")
-  const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  const id = parseInt(rawId, 10)
+  const id = parseMediaRouteId(origId)
   const season = parseInt(c.req.param("season"), 10)
 
   if (isNaN(id) || isNaN(season)) {
@@ -186,10 +186,9 @@ mediaRouter.get("/tv/:id/season/:season", async (c) => {
   let tmdbId = id
   if (isKp) {
     try {
-      const info = await resolveTmdbInfoByKp(id)
-      if (info?.tmdbId) tmdbId = info.tmdbId
-    } catch {
-      // Continue with id as fallback
+      tmdbId = (await requireKpIdentity(id, "tv")).tmdbId
+    } catch (err) {
+      return handleRouteError(c, err, "Не удалось определить сериал")
     }
   }
 
@@ -230,8 +229,7 @@ mediaRouter.get("/tv/:id/season/:season", async (c) => {
 mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
   const origId = c.req.param("id")
   const isKp = origId.startsWith("kp_")
-  const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  const id = parseInt(rawId, 10)
+  const id = parseMediaRouteId(origId)
   const season = parseInt(c.req.param("season"), 10)
   const episode = parseInt(c.req.param("episode"), 10)
 
@@ -242,10 +240,9 @@ mediaRouter.get("/tv/:id/season/:season/episode/:episode", async (c) => {
   let tmdbId = id
   if (isKp) {
     try {
-      const info = await resolveTmdbInfoByKp(id)
-      if (info?.tmdbId) tmdbId = info.tmdbId
-    } catch {
-      // Continue
+      tmdbId = (await requireKpIdentity(id, "tv")).tmdbId
+    } catch (err) {
+      return handleRouteError(c, err, "Не удалось определить сериал")
     }
   }
 
@@ -382,9 +379,31 @@ interface DetailsLookupOutcome {
 
 const DEGRADED_DETAILS_TTL_MS = 60 * 1000 // Short 60s TTL when Alloha timed out or failed
 
-async function handleTvDetails(id: number, isKp: boolean): Promise<DetailsLookupOutcome> {
+async function handleKpDetails(kpId: number): Promise<DetailsLookupOutcome> {
+  const mapped = await requireKpIdentity(kpId)
+  const outcome = mapped.isTv
+    ? await handleTvDetails(mapped.tmdbId, false, true)
+    : await handleMovieDetails(mapped.tmdbId, false, true)
+  // The KP lookup itself established the identity, even if optional stream
+  // enrichment later timed out. Preserve both IDs without mutating the shared
+  // canonical TMDB cache: another KP alias can point at the same TMDB title.
+  const source = outcome.details
+  const details: MediaDetailsDto = {
+    ...source,
+    externalIds: { ...source.externalIds, tmdb: mapped.tmdbId, kp: kpId },
+    ids: { ...source.ids, tmdb: mapped.tmdbId, kp: kpId },
+  }
+  // Never send an explicitly conflicting iframe to a KP-addressed client.
+  // Playback can still resolve from the verified KP ID using its normal path.
+  const conflictingSource = source.alloha?.kpId != null && Number(source.alloha.kpId) !== kpId
+  if (conflictingSource) delete details.alloha
+  return { details, degraded: outcome.degraded || conflictingSource }
+}
+
+async function handleTvDetails(id: number, isKp: boolean, typeLocked = false): Promise<DetailsLookupOutcome> {
+  if (isKp) return handleKpDetails(id)
   await fetchRemoteOverridesIfNeeded()
-  const cacheKey = `tv:v6:${isKp ? "kp_" : ""}${id}`
+  const cacheKey = `tv:v6:${id}`
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
   if (cached) {
     if (cached.ids) {
@@ -402,26 +421,15 @@ async function handleTvDetails(id: number, isKp: boolean): Promise<DetailsLookup
     return { details: cloneDetailsWithOverrides(enriched), degraded }
   }
 
-  let tmdbId = id
+  const tmdbId = id
   let resolvedIsTv = true
-  if (isKp) {
-    const info = await resolveTmdbInfoByKp(id)
-    if (info?.tmdbId) {
-      tmdbId = info.tmdbId
-      resolvedIsTv = info.isTv
-    }
-  }
-
-  if (!resolvedIsTv) {
-    return handleMovieDetails(tmdbId, false)
-  }
 
   let details: MediaDetailsDto
   try {
     details = await tmdb.getTvDetails(tmdbId)
   } catch (lookupErr) {
     // Only fall back to movie/KP on genuine 404 — NEVER on 503/429/timeout (prevents cross-media poisoning!)
-    if (!isTmdbNotFound(lookupErr)) {
+    if (typeLocked || !isTmdbNotFound(lookupErr)) {
       throw lookupErr
     }
     try {
@@ -447,9 +455,10 @@ async function handleTvDetails(id: number, isKp: boolean): Promise<DetailsLookup
   return { details: cloneDetailsWithOverrides(details), degraded }
 }
 
-async function handleMovieDetails(id: number, isKp: boolean): Promise<DetailsLookupOutcome> {
+async function handleMovieDetails(id: number, isKp: boolean, typeLocked = false): Promise<DetailsLookupOutcome> {
+  if (isKp) return handleKpDetails(id)
   await fetchRemoteOverridesIfNeeded()
-  const cacheKey = `movie:v6:${isKp ? "kp_" : ""}${id}`
+  const cacheKey = `movie:v6:${id}`
   const cached = getCached<MediaDetailsDto>(detailsCache, cacheKey)
   if (cached) {
     if (cached.ids) {
@@ -467,27 +476,15 @@ async function handleMovieDetails(id: number, isKp: boolean): Promise<DetailsLoo
     return { details: cloneDetailsWithOverrides(enriched), degraded }
   }
 
-  let tmdbId = id
+  const tmdbId = id
   let resolvedIsTv = false
-  if (isKp) {
-    const info = await resolveTmdbInfoByKp(id)
-    if (info?.tmdbId) {
-      tmdbId = info.tmdbId
-      resolvedIsTv = info.isTv
-    }
-  }
-
-  // If Alloha specifically flagged this KP entry as a TV serial (category 2), resolve TV details!
-  if (resolvedIsTv) {
-    return handleTvDetails(tmdbId, false)
-  }
 
   let details: MediaDetailsDto
   try {
     details = await tmdb.getMovieDetails(tmdbId)
   } catch (lookupErr) {
     // Only fall back to TV/KP on genuine 404 — NEVER on 503/429/timeout (prevents cross-media poisoning!)
-    if (!isTmdbNotFound(lookupErr)) {
+    if (typeLocked || !isTmdbNotFound(lookupErr)) {
       throw lookupErr
     }
     try {
@@ -518,8 +515,7 @@ mediaRouter.get("/movie/:id", async (c) => {
   const origId = c.req.param("id")
   const isTvParam = c.req.query("type") === "tv" || origId.startsWith("tv_")
   const isKp = origId.startsWith("kp_")
-  const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  const id = parseInt(rawId, 10)
+  const id = parseMediaRouteId(origId)
   if (isNaN(id)) {
     return c.json({ status: "error", message: "Invalid movie ID" }, 400)
   }
@@ -540,8 +536,7 @@ mediaRouter.get("/tv/:id", async (c) => {
   const origId = c.req.param("id")
   const isMovieParam = c.req.query("type") === "movie" || origId.startsWith("movie_")
   const isKp = origId.startsWith("kp_")
-  const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  const id = parseInt(rawId, 10)
+  const id = parseMediaRouteId(origId)
   if (isNaN(id)) {
     return c.json({ status: "error", message: "Invalid TV ID" }, 400)
   }
@@ -562,8 +557,7 @@ mediaRouter.get("/media/:id", async (c) => {
   const origId = c.req.param("id")
   const isTvParam = c.req.query("type") === "tv" || origId.startsWith("tv_")
   const isKp = origId.startsWith("kp_")
-  const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  const id = parseInt(rawId, 10)
+  const id = parseMediaRouteId(origId)
   if (isNaN(id)) {
     return c.json({ status: "error", message: "Invalid media ID" }, 400)
   }
@@ -610,8 +604,7 @@ const handleMediaImages = async (c: any) => {
   const isExplicitTv = c.req.query("type") === "tv" || origId.startsWith("tv_") || path.includes("/tv/")
   let isTv = isExplicitTv
   const isKp = origId.startsWith("kp_")
-  const rawId = origId.replace(/^(tmdb_|kp_|tv_|movie_)/, "")
-  const id = parseInt(rawId, 10)
+  const id = parseMediaRouteId(origId)
   if (isNaN(id)) {
     return c.json({ status: "error", message: "Invalid media ID" }, 400)
   }
@@ -619,11 +612,9 @@ const handleMediaImages = async (c: any) => {
   try {
     let tmdbId = id
     if (isKp) {
-      const resolved = await resolveTmdbInfoByKp(id)
-      if (resolved?.tmdbId) {
-        tmdbId = resolved.tmdbId
-        isTv = resolved.isTv
-      }
+      const resolved = await requireKpIdentity(id)
+      tmdbId = resolved.tmdbId
+      isTv = resolved.isTv
     }
 
     const initialCacheKey = `images:v3:${isTv ? "tv" : "movie"}:${tmdbId}`
@@ -641,7 +632,7 @@ const handleMediaImages = async (c: any) => {
         throw firstErr
       }
       // Fallback 1: Try other media type only if caller did not specify an explicit opposite type
-      if (!isExplicitMovie && !isExplicitTv) {
+      if (!isKp && !isExplicitMovie && !isExplicitTv) {
         try {
           images = await tmdb.getMediaImages(tmdbId, !isTv)
           isTv = !isTv

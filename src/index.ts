@@ -8,6 +8,7 @@ import { categoriesRouter } from "./routes/categories"
 import voiceoversRouter from "./routes/voiceovers"
 import { tmdb, TmdbHttpError, clearTmdbSubrequestCache } from "./services/tmdb"
 import { lookupAllohaCatalog, resolveTmdbInfoByKp } from "./services/alloha"
+import { KP_IDENTITY_CONTRACT_VERSION, requireKpIdentity } from "./services/typedKpIdentity"
 import { listCache, detailsCache, imageNotFoundCache, getCached, setCached } from "./services/cache"
 import { getOverride, fetchRemoteOverridesIfNeeded, setOverridesInvalidator } from "./services/overrides"
 import { clearSearchCaches } from "./search/cache"
@@ -68,6 +69,9 @@ app.get("/", (c) => c.json({
 }))
 
 app.get("/health", async (c) => {
+  // Marker is intentionally nonsecret and must come from the serving runtime.
+  c.header("X-Sloosh-KP-Identity", KP_IDENTITY_CONTRACT_VERSION)
+  c.header("Cache-Control", "no-store")
   const adapters = getRuntimeAdapters()
   const redisStatus = adapters.responseCache
     ? ((await adapters.responseCache.ping().catch(() => false)) ? "ok" : "degraded")
@@ -716,22 +720,15 @@ async function resolveDetailsForImageProxy(parsed: {
   }
 
   if (parsed.isKp) {
-    const cachedKp =
-      getCached<MediaDetailsDto>(detailsCache, `tv:v6:kp_${parsed.id}`) ||
-      getCached<MediaDetailsDto>(detailsCache, `movie:v6:kp_${parsed.id}`)
-    if (cachedKp) {
-      items.push(cachedKp)
-      return { items, sawUpstreamError }
-    }
+    // Resolve only within the KP namespace. A transient failure must not seed
+    // the mutable image route's negative cache and hide valid artwork for 10m.
     try {
-      const kpInfo = await resolveTmdbInfoByKp(parsed.id)
-      if (kpInfo?.tmdbId) {
-        const res = await fetchAndCacheTypedDetails(kpInfo.tmdbId, kpInfo.isTv ? "tv" : "movie")
-        if (res.item) items.push(res.item)
-        if (res.upstreamError) sawUpstreamError = true
-      }
-    } catch {
-      sawUpstreamError = true
+      const kpInfo = await requireKpIdentity(parsed.id)
+      const res = await fetchAndCacheTypedDetails(kpInfo.tmdbId, kpInfo.isTv ? "tv" : "movie")
+      if (res.item) items.push(res.item)
+      if (res.upstreamError) sawUpstreamError = true
+    } catch (err) {
+      if (!isTmdbNotFound(err)) sawUpstreamError = true
     }
     return { items, sawUpstreamError }
   }
