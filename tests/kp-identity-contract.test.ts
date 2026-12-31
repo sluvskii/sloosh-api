@@ -87,7 +87,7 @@ it("keeps all explicit KP routes on the mapped title and leaves old numeric clie
     const get = async (p:string) => {
       const res = await app.request(p,{headers:{Authorization:"Bearer "+t}})
       const data:any = await res.json()
-      return {status:res.status,data:data.data,cache:res.headers.get("X-Cache")}
+      return {status:res.status,data:data.data,cache:res.headers.get("X-Cache"), marker:res.headers.get("X-Sloosh-KP-Identity"),etag:res.headers.get("ETag")}
     }
     try {
       const details = await get(kpPaths[0])
@@ -96,7 +96,29 @@ it("keeps all explicit KP routes on the mapped title and leaves old numeric clie
       assert.equal(details.data.externalIds.kp, 70041)
       assert.equal(details.data.productionCompanies[0].name,"Studio 70")
       assert.equal(details.cache,"MISS")
-      assert.equal((await get(kpPaths[0])).cache,"HIT")
+      assert.equal(details.marker,"1")
+      const hit = await get(kpPaths[0])
+      assert.equal(hit.cache,"HIT")
+      assert.equal(hit.marker,"1")
+      const conditional = await app.request(kpPaths[0],{headers:{Authorization:"Bearer "+t,"If-None-Match":details.etag!}})
+      assert.equal(conditional.status,304)
+      assert.equal(conditional.headers.get("X-Sloosh-KP-Identity"),"1")
+      assert.equal(await conditional.text(),"")
+      const head = await app.request(kpPaths[0],{method:"HEAD",headers:{Authorization:"Bearer "+t}})
+      assert.equal(head.status,200)
+      assert.equal(head.headers.get("X-Sloosh-KP-Identity"),"1")
+      const variants = [
+        kpPaths[1], kpPaths[2], kpPaths[3], kpPaths[4], kpPaths[5], kpPaths[6], kpPaths[7], kpPaths[9],
+        "/api/v2/movie/kp_70041/images", "/api/v1/tv/kp_70042/images",
+        "/api/v1/tv/kp_70042/season/1/episode/0",
+        "/api/v1/media/tv/kp_70042/related/studio",
+        "/api/v1/movie/%6b%70_70041?kpContract=1",
+      ]
+      for (const path of variants) {
+        const response = await get(path)
+        assert.equal(response.status,200,path)
+        assert.equal(response.marker,"1",path)
+      }
       assert.equal((await get(kpPaths[1])).data.ids.tmdb,70052)
       assert.equal((await get(kpPaths[2])).data.ids.tmdb,70052)
       const related = await get(kpPaths[3])
@@ -111,7 +133,11 @@ it("keeps all explicit KP routes on the mapped title and leaves old numeric clie
       assert.equal(visited.includes("/movie/70041"),false)
       // Plain numeric/TMDB clients must continue treating the same integer in their own namespace.
       assert.equal((await get("/api/v1/media/movie/70041/related/studio")).data.label,"Studio 60")
-      assert.equal((await get("/api/v1/movie/70041")).data.ids.tmdb,70041)
+      const legacy = await get("/api/v1/movie/70041")
+      assert.equal(legacy.data.ids.tmdb,70041)
+      assert.equal(legacy.marker,null)
+      assert.equal((await get("/api/v1/media/movie/70041/related/studio")).marker,null)
+      assert.equal((await get("/api/v1/popular?page=1")).marker,null)
       assert.equal((await get("/api/v1/popular?page=1")).data.items[0].id,"unaffected")
       assert.equal((await get("/api/v1/popular?page=1")).cache,"HIT")
       assert.equal(store.get("e0:/api/v1/popular?page=1"),unaffected)
@@ -124,7 +150,11 @@ it("keeps all explicit KP routes on the mapped title and leaves old numeric clie
         for (const p of [
           "/movie/kp_"+id, "/tv/kp_"+id, "/media/kp_"+id+"/images", "/tv/kp_"+id+"/season/1",
           "/tv/kp_"+id+"/season/1/episode/1", "/media/movie/kp_"+id+"/related/studio", "/media/movie/kp_"+id+"/collection",
-        ]) assert.equal((await get("/api/v1"+p)).status,status,p)
+        ]) {
+          const err = await get("/api/v1"+p)
+          assert.equal(err.status,status,p)
+          assert.equal(err.marker,"1",p)
+        }
         assert.equal(visited.some(p=>p.includes(String(id))),false)
       }
       assert.equal((await get("/api/v1/movie/kp_70059")).status,404)
@@ -141,16 +171,42 @@ it("keeps all explicit KP routes on the mapped title and leaves old numeric clie
       assert.equal(canonical.data.alloha.kpId,70041)
       assert.equal((await get("/api/v1/movie/kp_70063")).status,502)
       for (const id of ["kp_0","kp_70041oops","kp_-70041"]) {
-        assert.equal((await get("/api/v1/movie/"+id)).status,400)
+        const invalid = await get("/api/v1/movie/"+id)
+        assert.equal(invalid.status,400)
+        assert.equal(invalid.marker,"1")
         assert.equal((await get("/api/v1/media/movie/"+id+"/collection")).status,400)
       }
       // Mutable artwork must not negatively cache an upstream mapping outage as a missing poster.
       const art = "/api/v1/images/backdrops/kp_70064/w780"
       const firstArt = await app.request(art,{headers:{Authorization:"Bearer "+t}})
       assert.equal(firstArt.status,502)
+      assert.equal(firstArt.headers.get("X-Sloosh-KP-Identity"),"1")
       transientArtworkFails = false
       const nextArt = await app.request(art,{headers:{Authorization:"Bearer "+t}})
       assert.equal(nextArt.status,200)
+      assert.equal(nextArt.headers.get("X-Sloosh-KP-Identity"),"1")
+      for (const path of [
+        "/api/v1/images/logos/kp_70041", "/api/v1/images/logos/kp_70041/w300",
+        "/api/v1/images/posters/kp_70041/textless", "/api/v1/images/posters/kp_70041/w500/textless",
+      ]) {
+        const response = await app.request(path,{headers:{Authorization:"Bearer "+t}})
+        assert.ok([200,404].includes(response.status),path)
+        assert.equal(response.headers.get("X-Sloosh-KP-Identity"),"1",path)
+      }
+      const unauthorized = await app.request("/api/v2/media/movie/kp_70041/collection")
+      assert.equal(unauthorized.status,401)
+      assert.equal(unauthorized.headers.get("X-Sloosh-KP-Identity"),"1")
+      for (const path of [
+        "/api/v1/media/kp_70041/unknown",
+        "/api/v1/person/kp_70041",
+        "/api/v1/collection/kp_70041",
+        "/api/v1/media/movie/kp_70041/related/cast",
+        "/api/v2/images/backdrops/kp_70041/w780",
+        "/api/v3/movie/kp_70041",
+        "/api/v1/images/tmdb/w500/kp_70041.jpg",
+        "/api/v1/movie/kp_70041/season/1",
+      ]) assert.equal((await app.request(path)).headers.get("X-Sloosh-KP-Identity"),null,path)
+      assert.equal((await app.request("/api/v1/movie/kp_70041",{method:"POST"})).headers.get("X-Sloosh-KP-Identity"),null)
     } finally { resetRuntimeAdapters() }
   } finally {
     globalThis.fetch = previous

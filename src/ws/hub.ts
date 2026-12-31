@@ -35,6 +35,9 @@ interface SocketState {
   uid: string
   isAdmin: boolean
   idToken: string
+  authExpiresAtMs: number
+  authDeadlineTimer: ReturnType<typeof setTimeout> | null
+  authRefreshGeneration: number
   ws: WebSocket
   connectedAtMs: number
   lastPongAtMs: number
@@ -81,6 +84,12 @@ export function extractWsAuthToken(req: IncomingMessage): { token: string | null
   }
 
   return { token: null }
+}
+
+function tokenDeadlineMs(exp: unknown): number | null {
+  if (typeof exp !== "number" || !Number.isFinite(exp)) return null
+  const deadlineMs = exp * 1000
+  return Number.isFinite(deadlineMs) && deadlineMs > Date.now() ? deadlineMs : null
 }
 
 function rejectUpgrade(socket: Duplex, statusCode: 401 | 403 | 404 | 429 | 503, message: string): void {
@@ -209,19 +218,27 @@ export class SlooshWebSocketHub {
     }
 
     if (this.closed || socket.destroyed) return
+    const deadlineMs = tokenDeadlineMs(verified.payload.exp)
+    if (deadlineMs === null) {
+      rejectUpgrade(socket, 401, "Invalid or expired token")
+      return
+    }
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {
-      this.attachClient(ws, verified.uid, verified.isAdmin, token)
+      this.attachClient(ws, verified.uid, verified.isAdmin, token, deadlineMs)
     })
   }
 
-  private attachClient(ws: WebSocket, uid: string, isAdmin: boolean, idToken: string): void {
+  private attachClient(ws: WebSocket, uid: string, isAdmin: boolean, idToken: string, authExpiresAtMs: number): void {
     const now = Date.now()
     const client: SocketState = {
       id: `ws_${++this.socketSeq}_${now.toString(36)}`,
       uid,
       isAdmin,
       idToken,
+      authExpiresAtMs,
+      authDeadlineTimer: null,
+      authRefreshGeneration: 0,
       ws,
       connectedAtMs: now,
       lastPongAtMs: now,
@@ -255,6 +272,7 @@ export class SlooshWebSocketHub {
     }
 
     uidSet.add(client)
+    this.armAuthDeadline(client)
 
     // Cancel any pending offline grace transition (e.g. Wi-Fi <-> cellular handoff)
     const pendingOffline = this.offlineTimers.get(uid)
@@ -276,6 +294,7 @@ export class SlooshWebSocketHub {
     })
 
     ws.on("pong", () => {
+      if (!this.ensureClientAuthenticated(client)) return
       client.lastPongAtMs = Date.now()
       void this.refreshPresenceHeartbeat(client.uid)
     })
@@ -293,8 +312,33 @@ export class SlooshWebSocketHub {
     })
   }
 
+  private armAuthDeadline(client: SocketState): void {
+    if (client.authDeadlineTimer) clearTimeout(client.authDeadlineTimer)
+    // Cap the timer argument to Node's supported interval; recheck the absolute deadline.
+    const delay = Math.min(2_147_483_647, Math.max(0, client.authExpiresAtMs - Date.now()))
+    client.authDeadlineTimer = setTimeout(() => {
+      client.authDeadlineTimer = null
+      if (this.ensureClientAuthenticated(client)) this.armAuthDeadline(client)
+    }, delay)
+    client.authDeadlineTimer.unref?.()
+  }
+
+  private ensureClientAuthenticated(client: SocketState): boolean {
+    if (!this.clients.has(client) || this.closed) return false
+    if (client.authExpiresAtMs > Date.now()) return true
+    this.detachClient(client)
+    try {
+      client.ws.close(4002, "Authentication expired")
+    } catch {
+      client.ws.terminate()
+    }
+    return false
+  }
+
   private detachClient(client: SocketState): void {
     if (!this.clients.delete(client)) return
+    if (client.authDeadlineTimer) clearTimeout(client.authDeadlineTimer)
+    client.authDeadlineTimer = null
 
     for (const targetUid of client.presenceSubscriptions) {
       const watchers = this.presenceWatchers.get(targetUid)
@@ -343,6 +387,7 @@ export class SlooshWebSocketHub {
   private runHeartbeatSweep(): void {
     const now = Date.now()
     for (const client of this.clients) {
+      if (!this.ensureClientAuthenticated(client)) continue
       if (now - client.lastPongAtMs > HEARTBEAT_TIMEOUT_MS) {
         this.detachClient(client)
         client.ws.terminate()
@@ -365,7 +410,7 @@ export class SlooshWebSocketHub {
   }
 
   private sendJson(client: SocketState, payload: Record<string, unknown>): void {
-    if (client.ws.readyState !== WebSocket.OPEN) return
+    if (!this.ensureClientAuthenticated(client) || client.ws.readyState !== WebSocket.OPEN) return
     try {
       client.ws.send(JSON.stringify(payload))
     } catch {
@@ -594,6 +639,7 @@ export class SlooshWebSocketHub {
   }
 
   private async handleMessage(client: SocketState, rawData: unknown): Promise<void> {
+    if (!this.ensureClientAuthenticated(client)) return
     client.lastPongAtMs = Date.now()
 
     if (!this.checkInboundRateLimit(client)) {
@@ -633,7 +679,11 @@ export class SlooshWebSocketHub {
       case "auth:refresh": {
         const nextToken = typeof msg.token === "string" ? msg.token.trim() : ""
         if (!nextToken) return
+        const generation = ++client.authRefreshGeneration
         const verified = await this.verifyToken(nextToken, { checkBan: true })
+        if (!this.ensureClientAuthenticated(client)) return
+        // A slower, older refresh cannot overwrite the newest request's result.
+        if (generation !== client.authRefreshGeneration) return
         if (!verified.ok) {
           if (verified.status === 403) {
             this.detachClient(client)
@@ -649,8 +699,13 @@ export class SlooshWebSocketHub {
           this.sendJson(client, { type: "error", code: "forbidden_auth", message: "UID mismatch" })
           return
         }
+        const deadlineMs = tokenDeadlineMs(verified.payload.exp)
+        // Never shorten a live lease on a stale but still-valid token.
+        if (deadlineMs === null || deadlineMs < client.authExpiresAtMs) return
         client.idToken = nextToken
         client.isAdmin = verified.isAdmin
+        client.authExpiresAtMs = deadlineMs
+        this.armAuthDeadline(client)
         this.sendJson(client, { type: "auth:refreshed", serverNowMs: Date.now() })
         return
       }
@@ -819,6 +874,7 @@ export class SlooshWebSocketHub {
 
         if (msg.action !== "reaction") {
           const isOwner = await this.isChannelOwner(channelId, client)
+          if (!this.ensureClientAuthenticated(client)) return
           if (!isOwner) {
             this.sendJson(client, {
               type: "error",
@@ -868,6 +924,7 @@ export class SlooshWebSocketHub {
         }
 
         const existing = await this.loadWatchPartyRoom(partyId)
+        if (!this.ensureClientAuthenticated(client)) return
         if (existing && existing.status === "active" && existing.hostUid !== client.uid) {
           this.sendJson(client, { type: "error", code: "forbidden_wp", message: "Watch party already exists" })
           return
@@ -881,6 +938,7 @@ export class SlooshWebSocketHub {
         // If launching from a Swipe Room that already launched an active Watch Party, join/redirect cleanly instead of forking
         if (swipePartyId && (!existing || existing.status !== "active")) {
           const swipeRoom = await this.loadWatchPartyRoom(swipePartyId)
+          if (!this.ensureClientAuthenticated(client)) return
           const priorLaunchedId = swipeRoom?.swipe?.launchedPartyId
           if (
             swipeRoom &&
@@ -890,6 +948,7 @@ export class SlooshWebSocketHub {
             (swipeRoom.hostUid === client.uid || swipeRoom.allowedUids.includes(client.uid))
           ) {
             const activeLaunched = await this.loadWatchPartyRoom(priorLaunchedId)
+            if (!this.ensureClientAuthenticated(client)) return
             if (activeLaunched && activeLaunched.status === "active") {
               this.sendJson(client, {
                 type: "wp:swipe:launched",
@@ -905,6 +964,7 @@ export class SlooshWebSocketHub {
 
         if (client.watchPartyId && client.watchPartyId !== partyId) {
           await this.removeSocketFromWatchParty(client, client.watchPartyId, false)
+          if (!this.ensureClientAuthenticated(client)) return
         }
 
         const isReconnectingExisting = Boolean(
@@ -967,6 +1027,7 @@ export class SlooshWebSocketHub {
             }
 
         await this.saveWatchPartyRoom(room)
+        if (!this.ensureClientAuthenticated(client)) return
         client.watchPartyId = partyId
         let socks = this.watchPartySockets.get(partyId)
         if (!socks) {
@@ -983,6 +1044,7 @@ export class SlooshWebSocketHub {
 
         if (swipePartyId && !isReconnectingExisting) {
           const swipeRoom = await this.loadWatchPartyRoom(swipePartyId)
+          if (!this.ensureClientAuthenticated(client)) return
           if (
             swipeRoom &&
             swipeRoom.status === "active" &&
@@ -992,6 +1054,7 @@ export class SlooshWebSocketHub {
             swipeRoom.swipe.launchedPartyId = partyId
             swipeRoom.updatedAtMs = now
             await this.saveWatchPartyRoom(swipeRoom)
+            if (!this.ensureClientAuthenticated(client)) return
             this.sendToWatchParty(
               swipePartyId,
               {
@@ -1032,6 +1095,7 @@ export class SlooshWebSocketHub {
         if (!partyId) return
 
         const room = await this.loadWatchPartyRoom(partyId)
+        if (!this.ensureClientAuthenticated(client)) return
         if (!room) {
           this.sendJson(client, {
             type: "wp:not_found",
@@ -1068,9 +1132,11 @@ export class SlooshWebSocketHub {
         }
         room.updatedAtMs = Date.now()
         await this.saveWatchPartyRoom(room)
+        if (!this.ensureClientAuthenticated(client)) return
 
         if (client.watchPartyId && client.watchPartyId !== partyId) {
           await this.removeSocketFromWatchParty(client, client.watchPartyId, false)
+          if (!this.ensureClientAuthenticated(client)) return
         }
 
         client.watchPartyId = partyId
@@ -1109,6 +1175,7 @@ export class SlooshWebSocketHub {
         if (!partyId) return
 
         const room = await this.loadWatchPartyRoom(partyId)
+        if (!this.ensureClientAuthenticated(client)) return
         if (!room || room.status === "closed") return
         if (!room.allowedUids.includes(client.uid) && room.hostUid !== client.uid) return
 
@@ -1199,6 +1266,7 @@ export class SlooshWebSocketHub {
         if (!partyId || !emoji) return
 
         const room = await this.loadWatchPartyRoom(partyId)
+        if (!this.ensureClientAuthenticated(client)) return
         if (!room || room.status === "closed") return
         if (!room.allowedUids.includes(client.uid) && room.hostUid !== client.uid) return
         if (!this.checkReactionRateLimit(client)) return
@@ -1232,6 +1300,7 @@ export class SlooshWebSocketHub {
         if (!partyId) return
 
         const existing = await this.loadWatchPartyRoom(partyId)
+        if (!this.ensureClientAuthenticated(client)) return
         if (existing && existing.status === "active" && existing.hostUid !== client.uid) {
           this.sendJson(client, { type: "error", code: "forbidden_wp", message: "Swipe room already exists" })
           return
@@ -1248,6 +1317,7 @@ export class SlooshWebSocketHub {
             ? await ensureWarmSwipeCandidates(this.appFetch, category, 20)
             : getWarmSwipeCandidates(category, 20)
         }
+        if (!this.ensureClientAuthenticated(client)) return
 
         const now = Date.now()
         const guestUid = sanitizeSafeId(msg.guestUid, 128)
@@ -1286,8 +1356,10 @@ export class SlooshWebSocketHub {
         }
 
         await this.saveWatchPartyRoom(room)
+        if (!this.ensureClientAuthenticated(client)) return
         if (client.watchPartyId && client.watchPartyId !== partyId) {
           await this.removeSocketFromWatchParty(client, client.watchPartyId, false)
+          if (!this.ensureClientAuthenticated(client)) return
         }
         client.watchPartyId = partyId
         let socks = this.watchPartySockets.get(partyId)
@@ -1326,6 +1398,7 @@ export class SlooshWebSocketHub {
         const partyId = sanitizeSafeId(msg.partyId, 96)
         if (!partyId) return
         const room = await this.loadWatchPartyRoom(partyId)
+        if (!this.ensureClientAuthenticated(client)) return
         if (!room || !room.swipe) {
           this.sendJson(client, { type: "wp:not_found", partyId, serverNowMs: Date.now() })
           return
@@ -1348,9 +1421,11 @@ export class SlooshWebSocketHub {
         if (!room.participantUids.includes(client.uid)) room.participantUids.push(client.uid)
         room.updatedAtMs = Date.now()
         await this.saveWatchPartyRoom(room)
+        if (!this.ensureClientAuthenticated(client)) return
 
         if (client.watchPartyId && client.watchPartyId !== partyId) {
           await this.removeSocketFromWatchParty(client, client.watchPartyId, false)
+          if (!this.ensureClientAuthenticated(client)) return
         }
         client.watchPartyId = partyId
         let socks = this.watchPartySockets.get(partyId)
@@ -1391,6 +1466,7 @@ export class SlooshWebSocketHub {
         if (!partyId || !mediaId) return
 
         const room = await this.loadWatchPartyRoom(partyId)
+        if (!this.ensureClientAuthenticated(client)) return
         if (!room || room.status === "closed" || !room.swipe) return
         if (!room.allowedUids.includes(client.uid) && room.hostUid !== client.uid) return
         if (room.swipe.status !== "voting") return
@@ -1416,6 +1492,7 @@ export class SlooshWebSocketHub {
           room.title = card.title
           room.posterUrl = card.posterUrl
           await this.saveWatchPartyRoom(room)
+          if (!this.ensureClientAuthenticated(client)) return
 
           this.sendToWatchParty(partyId, {
             type: "wp:swipe:match",
@@ -1427,6 +1504,7 @@ export class SlooshWebSocketHub {
         }
 
         await this.saveWatchPartyRoom(room)
+        if (!this.ensureClientAuthenticated(client)) return
         const voterVotedCount = Object.values(room.swipe.votes).filter(
           (perMedia) => perMedia[client.uid] !== undefined
         ).length
@@ -1451,11 +1529,13 @@ export class SlooshWebSocketHub {
         const partyId = sanitizeSafeId(msg.partyId, 96)
         if (!partyId) return
         const room = await this.loadWatchPartyRoom(partyId)
+        if (!this.ensureClientAuthenticated(client)) return
         if (!room || room.status === "closed" || !room.swipe) return
         if (!room.allowedUids.includes(client.uid) && room.hostUid !== client.uid) return
 
         if (client.watchPartyId && client.watchPartyId !== partyId) {
           await this.removeSocketFromWatchParty(client, client.watchPartyId, false)
+          if (!this.ensureClientAuthenticated(client)) return
         }
         client.watchPartyId = partyId
         let socks = this.watchPartySockets.get(partyId)
@@ -1476,6 +1556,7 @@ export class SlooshWebSocketHub {
         let deck = this.appFetch
           ? await ensureWarmSwipeCandidates(this.appFetch, category, 20)
           : getWarmSwipeCandidates(category, 20)
+        if (!this.ensureClientAuthenticated(client)) return
         if (deck.length < 4 && category === room.swipe.category) {
           const previous = room.swipe.deck.filter(item => matchesSwipeCategory(item, category))
           if (previous.length > deck.length) deck = previous.reverse()
@@ -1491,6 +1572,7 @@ export class SlooshWebSocketHub {
         }
         room.updatedAtMs = now
         await this.saveWatchPartyRoom(room)
+        if (!this.ensureClientAuthenticated(client)) return
 
         this.sendToWatchParty(partyId, {
           type: "wp:swipe:state",
@@ -1518,6 +1600,8 @@ export class SlooshWebSocketHub {
     this.offlineTimers.clear()
 
     for (const client of Array.from(this.clients)) {
+      if (client.authDeadlineTimer) clearTimeout(client.authDeadlineTimer)
+      client.authDeadlineTimer = null
       try {
         client.ws.close(1001, "Server restarting")
       } catch {

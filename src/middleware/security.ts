@@ -244,6 +244,8 @@ export async function verifyFirebaseIdToken(
     const verified = await jwtVerify(token, googleJwksResolver, {
       issuer: `https://securetoken.google.com/${config.firebaseProjectId}`,
       audience: config.firebaseProjectId,
+      // Firebase ID tokens always carry an expiry; a signature alone cannot create a timeless session.
+      requiredClaims: ["exp"],
     })
     payload = verified.payload
   } catch (err: any) {

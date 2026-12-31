@@ -52,19 +52,20 @@ export interface TokenOptions {
   audience?: string
   issuer?: string
   expiresIn?: string
+  omitExpiration?: boolean
 }
 
 export async function tokenFor(uid: string, options: TokenOptions = {}): Promise<string> {
   await startIdentityProvider()
   if (!signingKey) throw new Error("identity provider is not ready")
-  return new SignJWT({ sub: uid, uid })
+  const jwt = new SignJWT({ sub: uid, uid })
     .setProtectedHeader({ alg: "RS256", kid: "test-key" })
     .setIssuer(options.issuer || issuer)
     .setAudience(options.audience || projectId)
     .setSubject(uid)
     .setIssuedAt()
-    .setExpirationTime(options.expiresIn || "1h")
-    .sign(signingKey)
+  if (!options.omitExpiration) jwt.setExpirationTime(options.expiresIn || "1h")
+  return jwt.sign(signingKey)
 }
 
 export async function closeIdentityProvider(): Promise<void> {

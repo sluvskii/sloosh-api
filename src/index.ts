@@ -8,7 +8,7 @@ import { categoriesRouter } from "./routes/categories"
 import voiceoversRouter from "./routes/voiceovers"
 import { tmdb, TmdbHttpError, clearTmdbSubrequestCache } from "./services/tmdb"
 import { lookupAllohaCatalog, resolveTmdbInfoByKp } from "./services/alloha"
-import { KP_IDENTITY_CONTRACT_VERSION, requireKpIdentity } from "./services/typedKpIdentity"
+import { KP_IDENTITY_CONTRACT_VERSION, isKpIdentityResponsePath, requireKpIdentity } from "./services/typedKpIdentity"
 import { listCache, detailsCache, imageNotFoundCache, getCached, setCached } from "./services/cache"
 import { getOverride, fetchRemoteOverridesIfNeeded, setOverridesInvalidator } from "./services/overrides"
 import { clearSearchCaches } from "./search/cache"
@@ -45,6 +45,12 @@ app.use("*", async (c, next) => {
   await next()
   c.header("X-Content-Type-Options", "nosniff")
   c.header("X-Frame-Options", "DENY")
+  // Attach outside the API cache/auth middleware so a verified runtime marks
+  // both origin responses and its corrected KP cache hits (including 304).
+  // An older edge response lacking this marker must not attest the contract.
+  if ((c.req.method === "GET" || c.req.method === "HEAD") && isKpIdentityResponsePath(c.req.path)) {
+    c.header("X-Sloosh-KP-Identity", KP_IDENTITY_CONTRACT_VERSION)
+  }
 })
 
 // Health Check
